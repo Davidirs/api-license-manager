@@ -19,6 +19,8 @@
 const { db } = require("../firebase");
 const { normalizeLanguage } = require("./emailI18n");
 const { getWhaibotConfig, isIntegrationEnabled, isOrgWhatsappEnabled } = require("./whaibot");
+const { countOpenSystemIssues } = require("./systemStatus");
+const { listCustomRules } = require("../services/customAlertRules");
 
 const SEVERITIES = ["info", "success", "warning", "critical"];
 const ROLES = ["client", "supervisor", "administrator"];
@@ -55,6 +57,59 @@ const SYSTEM_RULES = [
         action: { labelKey: "notifications.system.whatsapp_available.action", href: "/settings#whatsapp" },
         // Se muestra como aviso emergente al iniciar sesión.
         popup: true,
+      };
+    },
+  },
+  {
+    id: "system_admin_permission_issues",
+    roles: ["administrator"],
+    async applies(ctx) {
+      const count = await countOpenSystemIssues();
+      ctx.openSystemIssuesCount = count;
+      return count > 0;
+    },
+    build(ctx) {
+      const n = ctx.openSystemIssuesCount || 1;
+      return {
+        severity: "warning",
+        icon: "alert",
+        title: `Permisos o errores pendientes (${n})`,
+        body: `Hay ${n} incidencia${n === 1 ? "" : "s"} de permisos/API en organizaciones registradas.`,
+        action: { label: "Ver Status del Sistema", href: "/system-status" },
+        popup: false,
+      };
+    },
+  },
+  {
+    id: "system_custom_rules_breach",
+    roles: ["client", "supervisor", "administrator"],
+    async applies(ctx) {
+      const targetOrgId = ctx.org?.orgId || ctx.org?.id || ctx.user?.orgId;
+      if (!targetOrgId) return false;
+      const rules = await listCustomRules(targetOrgId);
+      const breached = rules.filter(
+        (r) =>
+          r.enabled !== false &&
+          Array.isArray(r.subscribers) &&
+          r.subscribers.includes(ctx.username) &&
+          (r.state?.status === "exceeded" || r.state?.status === "warning"),
+      );
+      ctx.breachedCustomRules = breached;
+      return breached.length > 0;
+    },
+    build(ctx) {
+      const breached = ctx.breachedCustomRules || [];
+      const hasExceeded = breached.some((r) => r.state?.status === "exceeded");
+      const names = breached.map((r) => r.name).join(", ");
+      return {
+        severity: hasExceeded ? "critical" : "warning",
+        icon: "alert",
+        title: hasExceeded
+          ? `Límite personalizado superado (${breached.length})`
+          : `Aviso preventivo personalizado (${breached.length})`,
+        body: `${names}: ${breached[0]?.state?.lastSummary || "Revisa los límites configurados."}`,
+        action: { label: "Ver notificaciones personalizadas", href: "/settings#custom-alerts" },
+        popup: false,
       };
     },
   },

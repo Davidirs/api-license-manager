@@ -15,7 +15,7 @@ const PROMPTS = {
     kpiLicenses: "Licencias",
     kpiResources: "Recursos",
     kpiStorage: "Storage",
-    kpiAiTokens: "IA tokens",
+    kpiAiTokens: "Experience Units (Unidades de experiencia)",
     kpiOutbound: "Outbound attempts",
     metricsIntro:
       "Analiza las siguientes métricas de Genesys Cloud y proporciona un análisis sumamente conciso y directo estructurado exactamente en estas 3 secciones:",
@@ -54,7 +54,7 @@ const PROMPTS = {
     kpiLicenses: "Licenses",
     kpiResources: "Resources",
     kpiStorage: "Storage",
-    kpiAiTokens: "AI tokens",
+    kpiAiTokens: "Experience Units",
     kpiOutbound: "Outbound attempts",
     metricsIntro:
       "Analyze the following Genesys Cloud metrics and provide a very concise and direct analysis structured exactly into these 3 sections:",
@@ -93,7 +93,7 @@ const PROMPTS = {
     kpiLicenses: "Licenças",
     kpiResources: "Recursos",
     kpiStorage: "Storage",
-    kpiAiTokens: "Tokens de IA",
+    kpiAiTokens: "Experience Units (Unidades de experiência)",
     kpiOutbound: "Tentativas de Outbound",
     metricsIntro:
       "Analise as seguintes métricas do Genesys Cloud e forneça uma análise altamente concisa e direta estruturada exatamente nestas 3 seções:",

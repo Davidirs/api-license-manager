@@ -48,6 +48,8 @@ const EVENT = {
   INTEGRATION_UPDATED: "integration_updated",
   ANNOUNCEMENT_SAVED: "announcement_saved",
   ANNOUNCEMENT_DELETED: "announcement_deleted",
+  CUSTOM_RULE_SAVED: "custom_rule_saved",
+  CUSTOM_RULE_DELETED: "custom_rule_deleted",
   EMAIL_SENT: "email_sent",
   MONITOR_RUN: "monitor_run",
 };

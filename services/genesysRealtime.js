@@ -12,6 +12,11 @@
 const crypto = require("crypto");
 const tls = require("tls");
 const { getApiUrl } = require("../utils/genesysRegions");
+const {
+  extractMissingPermissions,
+  reportSystemIssue,
+  resolveSystemIssue,
+} = require("../utils/systemStatus");
 
 const EDGES = "/api/v2/telephony/providers/edges";
 
@@ -31,29 +36,53 @@ async function cached(key, ttlMs, loader) {
 }
 
 class GenesysError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code = null) {
     super(message);
     this.status = status;
+    this.code = code;
     this.expose = true;
   }
 }
 
-async function genesysGet(region, token, path, { timeoutMs = 15000 } = {}) {
+async function genesysRequest(
+  region,
+  token,
+  path,
+  { method = "GET", body, timeoutMs = 15000, orgContext } = {},
+) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(`${getApiUrl(region)}${path}`, {
+      method,
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
-      console.error(`❌ [realtime] GET ${path} → ${response.status}: ${detail.slice(0, 300)}`);
+      console.error(`❌ [realtime] ${method} ${path} → ${response.status}: ${detail.slice(0, 300)}`);
       if (response.status === 403) {
-        throw new GenesysError(
-          403,
-          "El cliente OAuth de la organización no tiene permiso de telefonía (Telephony > Plugin > All).",
-        );
+        const msg = path.startsWith(EDGES)
+          ? "El cliente OAuth de la organización no tiene permiso de telefonía (Telephony > Plugin > All)."
+          : `Sin permisos en Genesys Cloud (403) para ${path}.`;
+        if (orgContext?.orgId) {
+          const parsedPerms = extractMissingPermissions(detail);
+          const fallbackPerms = path.startsWith(EDGES)
+            ? ["telephony:plugin:all"]
+            : ["analytics:conversationDetail:view"];
+          reportSystemIssue({
+            orgId: orgContext.orgId,
+            orgname: orgContext.orgname,
+            issueKey: orgContext.issueKey || "genesys_realtime",
+            category: "permissions",
+            endpoint: `${method} ${path.split("?")[0]}`,
+            statusCode: 403,
+            missingPermissions: parsedPerms.length > 0 ? parsedPerms : fallbackPerms,
+            message: msg,
+          });
+        }
+        throw new GenesysError(403, msg, "MISSING_PERMISSIONS");
       }
       throw new GenesysError(response.status, `Error de la API de Genesys Cloud: ${response.status}`);
     }
@@ -63,12 +92,20 @@ async function genesysGet(region, token, path, { timeoutMs = 15000 } = {}) {
   }
 }
 
+function genesysGet(region, token, path, options) {
+  return genesysRequest(region, token, path, options);
+}
+
+function genesysPost(region, token, path, body, options) {
+  return genesysRequest(region, token, path, { ...options, method: "POST", body });
+}
+
 /** Recorre todas las páginas de un listado `{ entities, pageCount }`. */
-async function genesysGetAll(region, token, path, maxPages = 20) {
+async function genesysGetAll(region, token, path, maxPages = 20, options = {}) {
   const sep = path.includes("?") ? "&" : "?";
   const all = [];
   for (let page = 1; page <= maxPages; page++) {
-    const data = await genesysGet(region, token, `${path}${sep}pageSize=100&pageNumber=${page}`);
+    const data = await genesysGet(region, token, `${path}${sep}pageSize=100&pageNumber=${page}`, options);
     all.push(...(data.entities || []));
     if (!data.pageCount || page >= data.pageCount) break;
   }
@@ -116,27 +153,30 @@ function readProxyHosts(properties) {
 
 // ── Troncales ────────────────────────────────────────────────────────────────
 
-async function loadTrunkConfig(region, token, cacheKey) {
+async function loadTrunkConfig(region, token, cacheKey, orgContext) {
   return cached(`${cacheKey}:trunk-config`, 60_000, async () => {
+    const opts = orgContext ? { orgContext: { ...orgContext, issueKey: "trunks_telephony" } } : {};
     const [bases, trunks] = await Promise.all([
-      genesysGetAll(region, token, `${EDGES}/trunkbasesettings?trunkType=EXTERNAL&expand=properties`),
-      genesysGetAll(region, token, `${EDGES}/trunks?trunkType=EXTERNAL`),
+      genesysGetAll(region, token, `${EDGES}/trunkbasesettings?trunkType=EXTERNAL&expand=properties`, 20, opts),
+      genesysGetAll(region, token, `${EDGES}/trunks?trunkType=EXTERNAL`, 20, opts),
     ]);
+    if (orgContext?.orgId) resolveSystemIssue(orgContext.orgId, "trunks_telephony");
     return { bases, trunks };
   });
 }
 
-async function loadTrunkMetrics(region, token, cacheKey, trunkIds) {
+async function loadTrunkMetrics(region, token, cacheKey, trunkIds, orgContext) {
   if (trunkIds.length === 0) return [];
   // La configuración puede cambiar mientras el proceso sigue vivo. Incluye los
   // IDs en la clave para no reutilizar métricas de una lista anterior.
   const metricsKey = `${cacheKey}:trunk-metrics:${[...trunkIds].sort().join(",")}`;
   return cached(metricsKey, 4_000, async () => {
+    const opts = orgContext ? { orgContext: { ...orgContext, issueKey: "trunks_telephony" } } : {};
     const chunks = [];
     for (let i = 0; i < trunkIds.length; i += 50) chunks.push(trunkIds.slice(i, i + 50));
     const results = await Promise.all(
       chunks.map((ids) =>
-        genesysGet(region, token, `${EDGES}/trunks/metrics?trunkIds=${encodeURIComponent(ids.join(","))}`),
+        genesysGet(region, token, `${EDGES}/trunks/metrics?trunkIds=${encodeURIComponent(ids.join(","))}`, opts),
       ),
     );
     return results.flatMap((r) =>
@@ -146,17 +186,96 @@ async function loadTrunkMetrics(region, token, cacheKey, trunkIds) {
 }
 
 /**
+ * Fallback para organizaciones BYOC Cloud sin instancias Edge dedicadas en /trunks:
+ * obtiene las llamadas de voz activas desde Analytics Conversations Details.
+ */
+async function loadActiveVoiceCallsFromAnalytics(region, token, cacheKey, orgContext) {
+  return cached(`${cacheKey}:active-voice-analytics`, 4_000, async () => {
+    const now = new Date();
+    const startWindow = new Date(now.getTime() - 2 * 60 * 60 * 1000);
+    const pageSize = 100;
+    const maxPages = 3;
+    const interval = `${startWindow.toISOString()}/${now.toISOString()}`;
+
+    let inbound = 0;
+    let outbound = 0;
+    let fetched = 0;
+    let analyticsForbidden = false;
+
+    try {
+      const opts = orgContext ? { orgContext: { ...orgContext, issueKey: "trunks_analytics" } } : {};
+      for (let pageNumber = 1; pageNumber <= maxPages; pageNumber++) {
+        const page = await genesysPost(
+          region,
+          token,
+          "/api/v2/analytics/conversations/details/query",
+          {
+            interval,
+            order: "desc",
+            orderBy: "conversationStart",
+            paging: { pageSize, pageNumber },
+            segmentFilters: [
+              {
+                type: "and",
+                predicates: [
+                  { type: "dimension", dimension: "mediaType", operator: "matches", value: "voice" },
+                ],
+              },
+            ],
+          },
+          opts,
+        );
+
+        const batch = page.conversations || [];
+        fetched += batch.length;
+
+        for (const conv of batch) {
+          if (conv.conversationEnd != null) continue;
+          const hasActiveVoice = (conv.participants || []).some((p) =>
+            (p.sessions || []).some(
+              (s) => s.mediaType === "voice" && (s.segments || []).some((seg) => seg.segmentEnd == null),
+            ),
+          );
+          if (!hasActiveVoice) continue;
+          if (conv.originatingDirection === "inbound") inbound += 1;
+          else if (conv.originatingDirection === "outbound") outbound += 1;
+        }
+
+        if (batch.length < pageSize || (page.totalHits !== undefined && fetched >= page.totalHits)) {
+          break;
+        }
+      }
+      if (orgContext?.orgId) resolveSystemIssue(orgContext.orgId, "trunks_analytics");
+    } catch (err) {
+      if (err.status === 403) analyticsForbidden = true;
+      // Si el cliente OAuth no tiene permiso de Analytics (403), no bloqueamos la vista de troncales.
+      console.warn(`⚠️ [realtime] Analytics fallback llamadas activas: ${err.message}`);
+    }
+
+    return { inbound, outbound, analyticsForbidden };
+  });
+}
+
+/**
  * Troncales externas agrupadas por su configuración (External Trunk), con las
  * llamadas activas entrantes/salientes de cada una sumando sus instancias.
  */
-async function getTrunksRealtime({ token, region, cacheKey }) {
-  const { bases, trunks } = await loadTrunkConfig(region, token, cacheKey);
-  const metrics = await loadTrunkMetrics(
-    region,
-    token,
-    cacheKey,
-    trunks.map((t) => t.id),
-  );
+async function getTrunksRealtime({ token, region, cacheKey, orgId, orgname }) {
+  const orgContext = orgId ? { orgId, orgname } : null;
+  const { bases, trunks } = await loadTrunkConfig(region, token, cacheKey, orgContext);
+  const isByocCloudNoInstances = trunks.length === 0;
+  const [metrics, analyticsCalls] = await Promise.all([
+    loadTrunkMetrics(
+      region,
+      token,
+      cacheKey,
+      trunks.map((t) => t.id),
+      orgContext,
+    ),
+    isByocCloudNoInstances
+      ? loadActiveVoiceCallsFromAnalytics(region, token, cacheKey, orgContext)
+      : Promise.resolve(null),
+  ]);
 
   // Genesys publica las métricas de troncal sólo cuando cambian: su eventTime
   // es la última vez que reportó algo. Si el más reciente es viejo, las cifras
@@ -172,12 +291,14 @@ async function getTrunksRealtime({ token, region, cacheKey }) {
 
   const groups = new Map();
   bases.forEach((base) => {
+    if (base.state === "deleted") return;
     groups.set(base.id, {
       id: base.id,
       name: base.name,
       type: base.trunkMetabase?.name || null,
       state: base.state || null,
-      inService: base.inService !== false,
+      inService: base.state ? base.state === "active" : base.inService !== false,
+      enabled: base.enabled !== false,
       protocol: readProtocol(base.properties),
       terminationId: readTerminationId(base.properties),
       instances: [],
@@ -187,6 +308,7 @@ async function getTrunksRealtime({ token, region, cacheKey }) {
   });
 
   trunks.forEach((trunk) => {
+    if (trunk.state === "deleted") return;
     const baseId = trunk.trunkBase?.id || trunk.id;
     if (!groups.has(baseId)) {
       groups.set(baseId, {
@@ -195,6 +317,7 @@ async function getTrunksRealtime({ token, region, cacheKey }) {
         type: trunk.trunkMetabase?.name || null,
         state: null,
         inService: trunk.inService !== false,
+        enabled: trunk.enabled !== false,
         protocol: null,
         terminationId: null,
         instances: [],
@@ -223,14 +346,24 @@ async function getTrunksRealtime({ token, region, cacheKey }) {
   });
 
   const list = [...groups.values()].map((g) => {
+    const hasInstances = g.instances.length > 0;
     const connectedInstances = g.instances.filter((i) => i.connected === true).length;
     const knownInstances = g.instances.filter((i) => i.connected !== null).length;
     let status;
-    if (!g.inService || g.instances.every((i) => !i.inService)) status = "out_of_service";
-    else if (knownInstances === 0) status = g.instances.length ? "unknown" : "no_instances";
-    else if (connectedInstances === knownInstances) status = "operational";
-    else if (connectedInstances === 0) status = "disconnected";
-    else status = "degraded";
+    if (!g.inService || (hasInstances && g.instances.every((i) => !i.inService))) {
+      status = "out_of_service";
+    } else if (!hasInstances) {
+      // BYOC Cloud sin instancias Edge dedicadas: la troncal base está activa en la nube.
+      status = g.enabled === false ? "degraded" : "operational";
+    } else if (knownInstances === 0) {
+      status = "unknown";
+    } else if (connectedInstances === knownInstances) {
+      status = "operational";
+    } else if (connectedInstances === 0) {
+      status = "disconnected";
+    } else {
+      status = "degraded";
+    }
     return { ...g, status, total: g.inbound + g.outbound };
   });
 
@@ -246,11 +379,16 @@ async function getTrunksRealtime({ token, region, cacheKey }) {
     },
     { inbound: 0, outbound: 0, trunks: 0, operational: 0 },
   );
+  if (analyticsCalls) {
+    totals.inbound = analyticsCalls.inbound;
+    totals.outbound = analyticsCalls.outbound;
+  }
   totals.total = totals.inbound + totals.outbound;
 
   return {
     trunks: list,
     totals,
+    analyticsForbidden: Boolean(analyticsCalls?.analyticsForbidden),
     eventTime: new Date().toISOString(),
     metricsEventTime: latestMetricMs === null ? null : new Date(latestMetricMs).toISOString(),
   };
@@ -370,12 +508,29 @@ function splitHostPort(entry) {
   return { host: entry, port: 5061 };
 }
 
-async function getCertificatesRealtime({ token, region, cacheKey }) {
+async function getCertificatesRealtime({ token, region, cacheKey, orgId, orgname }) {
+  const orgContext = orgId ? { orgId, orgname } : null;
   return cached(`${cacheKey}:certificates`, 10 * 60_000, async () => {
+    const certOpts = orgContext ? { orgContext: { ...orgContext, issueKey: "certificates_telephony" } } : {};
     const [authorities, { bases }] = await Promise.all([
-      loadCertificateAuthorities(region, token),
-      loadTrunkConfig(region, token, cacheKey),
+      genesysGetAll(region, token, `${EDGES}/certificateauthorities`, 20, certOpts).then((items) =>
+        items.map((cert) => {
+          const daysLeft = cert.expirationDate ? daysUntil(cert.expirationDate) : null;
+          return {
+            id: cert.id,
+            name: cert.name,
+            type: cert.type || null,
+            state: cert.state || null,
+            issuer: cert.issuer || null,
+            expirationDate: cert.expirationDate || null,
+            daysLeft,
+            status: certStatus(daysLeft),
+          };
+        }),
+      ),
+      loadTrunkConfig(region, token, cacheKey, orgContext),
     ]);
+    if (orgContext?.orgId) resolveSystemIssue(orgContext.orgId, "certificates_telephony");
 
     const tlsTrunks = bases.filter((b) => readProtocol(b.properties) === "TLS");
     const endpoints = [];

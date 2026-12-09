@@ -110,6 +110,21 @@ function buildWhatsappMessage(tipo, p = {}) {
   switch (tipo) {
     case "alert":
       lines.push(tr(lang, "alert", { count, threshold }), ...metricLines(names, lang));
+      if (Array.isArray(p.overuseDetails) && p.overuseDetails.length > 0) {
+        const title =
+          lang === "en"
+            ? "Users in overuse:"
+            : lang === "pt"
+              ? "Usuários em sobreuso:"
+              : "Últimos usuarios en sobreuso:";
+        lines.push("", `*${title}*`);
+        for (const entry of p.overuseDetails) {
+          lines.push(`• ${entry.licenseName} (+${entry.overageCount}):`);
+          for (const [idx, u] of (entry.users || []).entries()) {
+            lines.push(`  ${idx + 1}. ${u.name}`);
+          }
+        }
+      }
       break;
     case "recovered": {
       lines.push(tr(lang, "recovered", { threshold }));

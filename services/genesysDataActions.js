@@ -15,6 +15,11 @@
 // nivel de detalle se obtuvo ("status" | "type" | "none").
 
 const { getApiUrl } = require("../utils/genesysRegions");
+const {
+  extractMissingPermissions,
+  reportSystemIssue,
+  resolveSystemIssue,
+} = require("../utils/systemStatus");
 
 const cache = new Map();
 async function cached(key, ttlMs, loader) {
@@ -27,14 +32,15 @@ async function cached(key, ttlMs, loader) {
 }
 
 class GenesysError extends Error {
-  constructor(status, message) {
+  constructor(status, message, code = null) {
     super(message);
     this.status = status;
+    this.code = code;
     this.expose = true;
   }
 }
 
-async function genesysRequest(region, token, path, { method = "GET", body, timeoutMs = 20000 } = {}) {
+async function genesysRequest(region, token, path, { method = "GET", body, timeoutMs = 20000, orgContext } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -48,10 +54,25 @@ async function genesysRequest(region, token, path, { method = "GET", body, timeo
       const detail = await response.text().catch(() => "");
       console.error(`❌ [dataActions] ${method} ${path} → ${response.status}: ${detail.slice(0, 300)}`);
       if (response.status === 403) {
-        throw new GenesysError(
-          403,
-          "El cliente OAuth de la organización no tiene permiso para ver las Data Actions (Analytics > Action Aggregate > View, Integrations > Action > View).",
-        );
+        const msg =
+          "El cliente OAuth de la organización no tiene permiso para ver las Data Actions (Analytics > Action Aggregate > View, Integrations > Action > View).";
+        if (orgContext?.orgId) {
+          const parsedPerms = extractMissingPermissions(detail);
+          reportSystemIssue({
+            orgId: orgContext.orgId,
+            orgname: orgContext.orgname,
+            issueKey: "data_actions",
+            category: "permissions",
+            endpoint: `${method} ${path.split("?")[0]}`,
+            statusCode: 403,
+            missingPermissions:
+              parsedPerms.length > 0
+                ? parsedPerms
+                : ["analytics:actionAggregate:view", "integrations:action:view"],
+            message: msg,
+          });
+        }
+        throw new GenesysError(403, msg, "MISSING_PERMISSIONS");
       }
       throw new GenesysError(response.status, `Error de la API de Genesys Cloud: ${response.status}`);
     }
@@ -62,7 +83,7 @@ async function genesysRequest(region, token, path, { method = "GET", body, timeo
 }
 
 /** Catálogo de acciones: id → { name, category }. */
-async function loadActionCatalog(region, token, cacheKey) {
+async function loadActionCatalog(region, token, cacheKey, orgContext) {
   return cached(`${cacheKey}:catalog`, 10 * 60 * 1000, async () => {
     const catalog = new Map();
     for (let page = 1; page <= 20; page++) {
@@ -70,6 +91,7 @@ async function loadActionCatalog(region, token, cacheKey) {
         region,
         token,
         `/api/v2/integrations/actions?pageSize=100&pageNumber=${page}`,
+        { orgContext },
       );
       (data.entities || []).forEach((a) => {
         catalog.set(a.id, {
@@ -83,10 +105,11 @@ async function loadActionCatalog(region, token, cacheKey) {
   });
 }
 
-function aggregateQuery(region, token, interval, groupBy) {
+function aggregateQuery(region, token, interval, groupBy, orgContext) {
   return genesysRequest(region, token, "/api/v2/analytics/actions/aggregates/query", {
     method: "POST",
     body: { interval, groupBy, metrics: ["tTotalExecution"] },
+    orgContext,
   });
 }
 
@@ -202,7 +225,8 @@ function dayInterval(date, timeZone) {
  * Rendimiento de las Data Actions de un día.
  * @returns {{ date, timezone, interval, errorBreakdown, totals, categories }}
  */
-async function getDataActionsPerformance({ token, region, cacheKey, date, timezone }) {
+async function getDataActionsPerformance({ token, region, cacheKey, date, timezone, orgId, orgname }) {
+  const orgContext = orgId ? { orgId, orgname } : null;
   const tz = timezone || "America/Mexico_City";
   const day =
     date && /^\d{4}-\d{2}-\d{2}$/.test(date)
@@ -212,12 +236,12 @@ async function getDataActionsPerformance({ token, region, cacheKey, date, timezo
 
   return cached(`${cacheKey}:perf:${day}:${tz}`, 60 * 1000, async () => {
     const [catalog, base, errors] = await Promise.all([
-      loadActionCatalog(region, token, cacheKey).catch((error) => {
+      loadActionCatalog(region, token, cacheKey, orgContext).catch((error) => {
         // Sin catálogo se muestran los ids; no es motivo para fallar.
         console.warn("⚠️ [dataActions] Catálogo no disponible:", error.message);
         return new Map();
       }),
-      aggregateQuery(region, token, interval, ["actionId"]),
+      aggregateQuery(region, token, interval, ["actionId"], orgContext),
       loadErrors(region, token, interval),
     ]);
 
@@ -284,6 +308,7 @@ async function getDataActionsPerformance({ token, region, cacheKey, date, timezo
       }))
       .sort((a, b) => a.name.localeCompare(b.name));
 
+    if (orgId) resolveSystemIssue(orgId, "data_actions");
     return {
       date: day,
       timezone: tz,

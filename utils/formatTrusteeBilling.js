@@ -116,6 +116,9 @@ function formatTrusteeBilling(billingData) {
   ];
 
   const listNameToken = [
+    "Genesys Cloud Experience Units",
+    "Genesys Cloud Experience Units Concurrent",
+    "Genesys Cloud Experience Units - GC1",
     "AI Experience Tokens Concurrent",
     "AI Experience Tokens",
     "AI Experience Tokens - GC1",
@@ -137,6 +140,7 @@ function formatTrusteeBilling(billingData) {
     .filter((usage) => listNameToken.includes(usage.name))
     .map((usage) => ({
       name: usage.name,
+      grouping: usage.grouping || "",
       prepayQuantity: usage.prepayQuantity ?? 0,
       overageQuantity:
         Number(usage.usageQuantity) > Number(usage.prepayQuantity)
@@ -157,8 +161,18 @@ function formatTrusteeBilling(billingData) {
       usageQuantity: usage.usageQuantity ?? 0,
     }));
 
+  const isExperienceUnitItem = (usage) =>
+    usage?.grouping === "rollup-usage" ||
+    usage?.grouping === "rollup" ||
+    usage?.unitOfMeasureType === "token" ||
+    usage?.partNumber === "GC-170-NV-AIT";
+
   const groupedByName = (billingData.usages || [])
-    .filter((usage) => listNameResources.includes(usage.name))
+    .filter(
+      (usage) =>
+        listNameResources.includes(usage.name) ||
+        (listNameAIExperience.includes(usage.name) && !isExperienceUnitItem(usage)),
+    )
     .reduce((acc, usage) => {
       const name = usage.name;
       if (!acc[name]) acc[name] = [];
@@ -182,11 +196,12 @@ function formatTrusteeBilling(billingData) {
         usageQty > prepay + incluido ? usageQty - (prepay + incluido) : 0,
       usageQuantity: usageQty,
       incluido: incluido,
+      unit: mainEntry.unitOfMeasureType || null,
     };
   });
 
   const listAIExperienceFounded = (billingData.usages || [])
-    .filter((usage) => listNameAIExperience.includes(usage.name))
+    .filter((usage) => listNameAIExperience.includes(usage.name) && isExperienceUnitItem(usage))
     .map((usage) => ({
       name: usage.name,
       prepayQuantity: usage.prepayQuantity ?? 0,
@@ -220,26 +235,25 @@ function formatTrusteeBilling(billingData) {
   for (let index = 0; index < listTokensFounded.length; index++) {
     const token = listTokensFounded[listTokensFounded.length - 1 - index];
     // Genesys devuelve las cantidades como texto: `"0" === 0` es falso, así que
-    // la entrada de tokens incluidos nunca se reconocía y podía pisar a la de
-    // tokens prepagados con ceros. Se compara siempre con números.
+    // la entrada de unidades incluidas nunca se reconocía y podía pisar a la de
+    // prepagadas con ceros. Se compara siempre con números.
+    // Además, `Genesys Cloud Experience Units` trae dos filas con el mismo nombre:
+    // una `grouping: "fair-use"` (incluidas, prepay=0) y otra `grouping: "rollup"` (principal).
     const prepay = toNumber(token.prepayQuantity);
     const usage = toNumber(token.usageQuantity);
-    if (token.overageQuantity === 0 && prepay === 0) {
-      tokensUnified.incluido = usage;
+    if (token.grouping === "fair-use" || (token.overageQuantity === 0 && prepay === 0 && !tokensUnified.name)) {
+      tokensUnified.incluido += usage;
     } else {
       tokensUnified.name = token.name;
       tokensUnified.prepayQuantity = prepay;
       tokensUnified.usageQuantity = usage;
-      tokensUnified.overageQuantity =
-        prepay > 0
-          ? usage > prepay + tokensUnified.incluido
-            ? usage - prepay
-            : 0
-          : usage > tokensUnified.incluido
-            ? usage - tokensUnified.incluido
-            : 0;
     }
   }
+  const totalIncludedPlusPrepay = tokensUnified.prepayQuantity + tokensUnified.incluido;
+  tokensUnified.overageQuantity =
+    tokensUnified.usageQuantity > totalIncludedPlusPrepay
+      ? tokensUnified.usageQuantity - totalIncludedPlusPrepay
+      : 0;
 
   const storage = buscarPorNombre(
     billingData.usages || [],

@@ -269,6 +269,129 @@ async function fetchOutboundCampaignAttempts(token, region, startDate, endDate, 
   return { totalAttempts, campaigns };
 }
 
+/**
+ * Detalle de uso facturable (usuarios asignados por licencia con su fecha de primer/último uso).
+ */
+async function fetchBillableUsage(token, region, startDate, endDate) {
+  if (!startDate || !endDate) return null;
+  const startIso = new Date(startDate).toISOString();
+  const endIso = new Date(endDate).toISOString();
+  const url = `${getApiUrl(region)}/api/v2/billing/reports/billableusage?startDate=${encodeURIComponent(startIso)}&endDate=${encodeURIComponent(endIso)}`;
+  return genesysFetch(url, token);
+}
+
+/**
+ * Para cada licencia/addon en sobreuso, extrae los últimos N usuarios (por fecha
+ * descendente) que causaron el excedente.
+ */
+function extractOveruseUsersByLicense(client, billableUsage) {
+  const usages = Array.isArray(billableUsage?.usages) ? billableUsage.usages : [];
+  if (!client || usages.length === 0) return [];
+
+  const allLicenses = [...(client.licencias || []), ...(client.addons || [])];
+  const result = [];
+
+  for (const lic of allLicenses) {
+    const prepay = Number(lic.prepayQuantity || 0);
+    const usage = Number(lic.usageQuantity || 0);
+    const overage = Number(lic.overageQuantity ?? Math.max(0, usage - prepay));
+    if (!Number.isFinite(overage) || overage <= 0) continue;
+
+    const match = usages.find((u) => u.name === lic.name);
+    const resources = Array.isArray(match?.resources) ? match.resources : [];
+    const sorted = [...resources].sort(
+      (a, b) => (Date.parse(b?.date || "") || 0) - (Date.parse(a?.date || "") || 0),
+    );
+    const users = sorted.slice(0, overage).map((r) => ({
+      name: r?.name || "—",
+      date: r?.date || null,
+    }));
+
+    result.push({
+      licenseName: lic.name,
+      prepay,
+      usage,
+      overageCount: overage,
+      users,
+    });
+  }
+
+  return result;
+}
+
+/**
+ * Estima los minutos de voz BYOC Cloud del período en curso mediante Analytics
+ * (cuando la API de Billing aún devuelve el mínimo 1 antes del cierre).
+ */
+async function fetchByocCloudEstimate({ token, region, startDate, endDate }) {
+  const now = new Date();
+  const start = startDate ? new Date(startDate) : new Date(now.getFullYear(), now.getMonth(), 1);
+  const rawEnd = endDate ? new Date(endDate) : now;
+  const end = rawEnd.getTime() > now.getTime() ? now : rawEnd;
+
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start >= end) {
+    return { estimatedMinutes: 0, totalCalls: 0, breakdown: { talkMinutes: 0, ivrMinutes: 0, waitMinutes: 0, dialingMinutes: 0, heldMinutes: 0 } };
+  }
+
+  const MAX_CHUNK_MS = 30 * 24 * 60 * 60 * 1000;
+  let totalCalls = 0;
+  let tTalk = 0;
+  let tIvr = 0;
+  let tWait = 0;
+  let tDialing = 0;
+  let tHeld = 0;
+  let tContacting = 0;
+
+  let cursor = start.getTime();
+  while (cursor < end.getTime()) {
+    const chunkEnd = Math.min(cursor + MAX_CHUNK_MS, end.getTime());
+    const interval = `${new Date(cursor).toISOString()}/${new Date(chunkEnd).toISOString()}`;
+    const body = {
+      interval,
+      metrics: ["nConnected", "tIvr", "tWait", "tTalk", "tHeld", "tDialing", "tContacting"],
+      filter: {
+        type: "and",
+        predicates: [{ type: "dimension", dimension: "mediaType", operator: "matches", value: "voice" }],
+      },
+    };
+    const data = await genesysFetch(
+      `${getApiUrl(region)}/api/v2/analytics/conversations/aggregates/query`,
+      token,
+      { method: "POST", body: JSON.stringify(body) },
+    );
+    for (const r of data.results || []) {
+      for (const bucket of r.data || []) {
+        for (const m of bucket.metrics || []) {
+          const sum = Number(m.stats?.sum || 0);
+          const count = Number(m.stats?.count || 0);
+          if (m.metric === "nConnected") totalCalls += count;
+          else if (m.metric === "tTalk") tTalk += sum;
+          else if (m.metric === "tIvr") tIvr += sum;
+          else if (m.metric === "tWait") tWait += sum;
+          else if (m.metric === "tDialing") tDialing += sum;
+          else if (m.metric === "tHeld") tHeld += sum;
+          else if (m.metric === "tContacting") tContacting += sum;
+        }
+      }
+    }
+    cursor = chunkEnd;
+  }
+
+  const totalMs = tTalk + tIvr + tWait + tDialing + tHeld + tContacting;
+  return {
+    estimatedMinutes: Math.round(totalMs / 60000),
+    totalCalls,
+    breakdown: {
+      talkMinutes: Math.round(tTalk / 60000),
+      ivrMinutes: Math.round(tIvr / 60000),
+      waitMinutes: Math.round(tWait / 60000),
+      dialingMinutes: Math.round(tDialing / 60000),
+      heldMinutes: Math.round(tHeld / 60000),
+    },
+    interval: `${start.toISOString()}/${end.toISOString()}`,
+  };
+}
+
 module.exports = {
   genesysFetch,
   fetchBillingPeriods,
@@ -277,6 +400,9 @@ module.exports = {
   fetchCompletedPeriod,
   fetchOutboundAttempts,
   fetchOutboundCampaignAttempts,
+  fetchBillableUsage,
+  extractOveruseUsersByLicense,
+  fetchByocCloudEstimate,
   periodId,
   periodIdFromPeriod,
   isoDay,

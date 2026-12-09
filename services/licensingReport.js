@@ -175,7 +175,7 @@ function calcularKpis(c, intentos = null) {
 
   const t = c.iaTokens || {};
   const tokens = {
-    nombre: t.name || "AI Experience Tokens",
+    nombre: t.name || "Genesys Cloud Experience Units",
     prepagados: num(t.prepayQuantity),
     incluidos: num(t.incluido),
     en_uso: num(t.usageQuantity),
@@ -263,7 +263,7 @@ function alertas(k) {
       lista.push({ nivel: "media", tema: r.nombre, detalle: `Uso al ${pyFixed(r.pct, 1)}% de lo comprometido.` });
     }
   }
-  for (const [nombre, x] of [["Storage", k.storage], ["IA Tokens", k.ia_tokens]]) {
+  for (const [nombre, x] of [["Storage", k.storage], ["Experience Units", k.ia_tokens]]) {
     if (x.sobreuso > 0) {
       lista.push({ nivel: "alta", tema: nombre, detalle: `Sobreuso de ${fmt(x.sobreuso, 0)}.` });
     } else if (x.pct !== null && x.pct >= 85) {

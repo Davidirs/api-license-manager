@@ -16,6 +16,7 @@ const { isKnownRegion } = require("../utils/genesysRegions");
 const { purgeOldLogs } = require("../utils/auditLog");
 const { isOrgWhatsappEnabled, normalizeNumbers } = require("../utils/whaibot");
 const { notifyPlatformError } = require("../utils/platformAlerts");
+const { listOrgIdsWithActiveCustomRules } = require("./customAlertRules");
 
 const PAGE_SIZE = Number(process.env.MONITOR_FIRESTORE_PAGE_SIZE) || 500;
 const CRON_EXPRESSION = process.env.MONITOR_CRON || "0 * * * *";
@@ -211,6 +212,15 @@ async function buildOrgJobs(orgs) {
       if (!jobs[orgId].users.some((u) => u.username === compact.username)) {
         jobs[orgId].users.push(compact);
       }
+    }
+  }
+
+  // Asegurar que las organizaciones con reglas personalizadas activas también se evalúen
+  const customRuleOrgIds = await listOrgIdsWithActiveCustomRules().catch(() => new Set());
+  for (const orgId of customRuleOrgIds) {
+    const org = orgs.byId[orgId];
+    if (org && !jobs[orgId]) {
+      jobs[orgId] = { ...org, users: [] };
     }
   }
 

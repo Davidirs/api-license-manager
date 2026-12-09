@@ -129,7 +129,80 @@ function normalizePayload(payload = {}) {
     periodClosed: Boolean(payload.periodClosed),
     resolved: Array.isArray(payload.resolved) ? payload.resolved : [],
     projection: payload.projection || null,
+    overuseDetails: Array.isArray(payload.overuseDetails) ? payload.overuseDetails : [],
   };
+}
+
+function escapeHtmlSafe(v) {
+  return String(v == null ? "" : v)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function overuseUsersBanner(overuseDetails, t) {
+  if (!Array.isArray(overuseDetails) || overuseDetails.length === 0) return "";
+  const lang = t.language || "es";
+  const heading =
+    lang === "en"
+      ? "Users causing overuse (most recent)"
+      : lang === "pt"
+        ? "Usuários que causaram o sobreuso (mais recentes)"
+        : "Últimos usuarios que causaron el sobreuso";
+
+  const blocks = overuseDetails
+    .map((entry) => {
+      const users = Array.isArray(entry.users) ? entry.users : [];
+      const rowsHtml = users
+        .map((u, idx) => {
+          const dt = u.date ? formatDate(u.date, t) : "—";
+          return `<tr style="border-bottom: 1px solid #fee2e2;">
+            <td style="padding: 6px 8px; color: #64748b; font-size: 12px; width: 32px;">${idx + 1}.</td>
+            <td style="padding: 6px 8px; color: #1f2937; font-size: 13px; font-weight: 500;">${escapeHtmlSafe(u.name)}</td>
+            <td style="padding: 6px 8px; color: #64748b; font-size: 12px; text-align: right;">${escapeHtmlSafe(dt)}</td>
+          </tr>`;
+        })
+        .join("");
+
+      return `<div style="margin-top: 12px;">
+        <p style="margin: 0 0 6px 0; color: #991b1b; font-size: 13px; font-weight: 600;">
+          ${escapeHtmlSafe(entry.licenseName)} (${entry.usage}/${entry.prepay} · +${entry.overageCount} en sobreuso)
+        </p>
+        ${
+          users.length > 0
+            ? `<table style="width: 100%; border-collapse: collapse; background: #ffffff; border: 1px solid #fecaca; border-radius: 6px;">${rowsHtml}</table>`
+            : ""
+        }
+      </div>`;
+    })
+    .join("");
+
+  return `<div style="background: #fff5f5; border: 1px solid #fecaca; border-radius: 8px; padding: 16px; margin-bottom: 24px;">
+    <h3 style="margin: 0 0 4px 0; color: #b91c1c; font-size: 15px; font-weight: 600;">${heading}</h3>
+    ${blocks}
+  </div>`;
+}
+
+function overuseUsersText(overuseDetails, t) {
+  if (!Array.isArray(overuseDetails) || overuseDetails.length === 0) return [];
+  const lang = t.language || "es";
+  const heading =
+    lang === "en"
+      ? "Users causing overuse:"
+      : lang === "pt"
+        ? "Usuários em sobreuso:"
+        : "Últimos usuarios que causaron el sobreuso:";
+  const lines = [heading];
+  for (const entry of overuseDetails) {
+    lines.push(`* ${entry.licenseName} (+${entry.overageCount}):`);
+    for (const [idx, u] of (entry.users || []).entries()) {
+      const dt = u.date ? ` (${formatDate(u.date, t)})` : "";
+      lines.push(`  ${idx + 1}. ${u.name}${dt}`);
+    }
+  }
+  lines.push("");
+  return lines;
 }
 
 // ── Bloques HTML reutilizables ───────────────────────────────────────────────
@@ -424,6 +497,7 @@ function generateNotificationEmailTemplate(templateType, payload) {
               : `<p style="font-size: 14px; color: #64748b;">${t("alert.none_above")}</p>`
           }
         </div>
+        ${overuseUsersBanner(ctx.overuseDetails, t)}
         <div style="background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 20px;">
           <h3 style="margin: 0 0 12px 0; color: #dc2626; font-size: 17px; font-weight: 600;">${t("alert.actions")}</h3>
           <p style="margin: 0 0 8px 0; color: #475569; font-size: 14px;">${t("alert.action_1")}</p>
@@ -454,6 +528,7 @@ function generateNotificationEmailTemplate(templateType, payload) {
           t("alert.text_metrics"),
           ...critical.map((k) => `- ${k.label} [${statusLabel(k.status, t)}]`),
           "",
+          ...overuseUsersText(ctx.overuseDetails, t),
           ctx.estimatedCost > 0
             ? t("cost.summary", { amount: formatMoney(ctx.estimatedCost, t) })
             : "",
@@ -506,9 +581,98 @@ function generateNotificationEmailTemplate(templateType, payload) {
       };
     }
 
+    case "custom_rule":
+      return buildCustomRuleEmail(payload, orgName, settings, t);
+
     default:
       throw new Error(`Tipo de plantilla de notificación no válido: ${templateType}`);
   }
+}
+
+function buildCustomRuleEmail(rawData, fallbackOrgName, settings, t) {
+  const data = rawData || {};
+  const resolvedOrg = data.orgname || fallbackOrgName || "Organización";
+  const ruleName = escapeHtmlSafe(data.ruleName || "Notificación personalizada");
+  const ruleTypeLabel = escapeHtmlSafe(data.ruleTypeLabel || "Regla personalizada");
+  const isRecovery = Boolean(data.isRecovery);
+  const isWarning = data.status === "warning" && !isRecovery;
+  const isTest = Boolean(data.isTest);
+  const customOrgName = escapeHtmlSafe(resolvedOrg);
+  const items = Array.isArray(data.items) ? data.items : [];
+
+  const headerColor = isRecovery ? "#16a34a" : isWarning ? "#d97706" : "#dc2626";
+  const badgePrefix = isTest ? "[PRUEBA] " : "";
+  const subject = isRecovery
+    ? `${badgePrefix}✅ Normalizado: ${data.ruleName || "Regla"} — ${resolvedOrg}`
+    : isWarning
+      ? `${badgePrefix}⚠️ Aviso preventivo: ${data.ruleName || "Regla"} — ${resolvedOrg}`
+      : `${badgePrefix}🚨 Límite superado: ${data.ruleName || "Regla"} — ${resolvedOrg}`;
+
+  const itemsHtml = items
+    .map((it) => {
+      const pct = Number(it.pct || 0);
+      const itemColor = it.status === "exceeded" ? "#dc2626" : it.status === "warning" ? "#d97706" : "#16a34a";
+      const usersList =
+        Array.isArray(it.recentUsers) && it.recentUsers.length > 0
+          ? `<div style="margin-top: 10px; background: #fff5f5; border: 1px solid #fecaca; border-radius: 6px; padding: 10px;">
+               <p style="margin: 0 0 6px 0; font-size: 12px; font-weight: 600; color: #991b1b;">Últimos usuarios que superaron el cupo:</p>
+               ${it.recentUsers
+                 .map(
+                   (u, idx) =>
+                     `<p style="margin: 2px 0; font-size: 12px; color: #334155;">${idx + 1}. <strong>${escapeHtmlSafe(u.name)}</strong>${u.date ? ` <span style="color:#64748b;">(${escapeHtmlSafe(formatDate(u.date, t))})</span>` : ""}</p>`,
+                 )
+                 .join("")}
+             </div>`
+          : "";
+
+      return `<div style="border: 1px solid #e2e8f0; border-left: 4px solid ${itemColor}; border-radius: 8px; padding: 14px; margin-bottom: 12px; background: #ffffff;">
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+          <strong style="font-size: 14px; color: #0f172a;">${escapeHtmlSafe(it.label)}</strong>
+          <span style="font-size: 13px; font-weight: 700; color: ${itemColor};">${escapeHtmlSafe(it.used)} / ${escapeHtmlSafe(it.limit)} (${pct}%)</span>
+        </div>
+        ${it.detail ? `<p style="margin: 6px 0 0 0; font-size: 12px; color: #64748b;">${escapeHtmlSafe(it.detail)}</p>` : ""}
+        ${usersList}
+      </div>`;
+    })
+    .join("");
+
+  const body = `
+    <div style="background: ${isRecovery ? "#ecfdf5" : isWarning ? "#fffbeb" : "#fef2f2"}; border: 1px solid ${isRecovery ? "#a7f3d0" : isWarning ? "#fde68a" : "#fecaca"}; border-radius: 8px; padding: 16px; margin-bottom: 20px;">
+      <p style="margin: 0 0 4px 0; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: #64748b;">${ruleTypeLabel}</p>
+      <h3 style="margin: 0 0 6px 0; color: ${headerColor}; font-size: 17px; font-weight: 600;">${ruleName}</h3>
+      <p style="margin: 0; color: #334155; font-size: 14px;">${escapeHtmlSafe(data.summaryMessage || "")}</p>
+    </div>
+    ${itemsHtml}`;
+
+  const textLines = [
+    subject,
+    `Organización: ${resolvedOrg}`,
+    `Regla: ${data.ruleName || ""} (${data.ruleTypeLabel || ""})`,
+    data.summaryMessage || "",
+    "",
+    ...items.flatMap((it) => {
+      const base = [`- ${it.label}: ${it.used} / ${it.limit} (${it.pct || 0}%)`];
+      if (Array.isArray(it.recentUsers) && it.recentUsers.length > 0) {
+        it.recentUsers.forEach((u, idx) => base.push(`   ${idx + 1}. ${u.name}`));
+      }
+      return base;
+    }),
+  ];
+
+  return {
+    subject,
+    html: shell({
+      headerColor,
+      footerColor: headerColor,
+      title: isRecovery ? "Regla Normalizada" : isWarning ? "Aviso Preventivo" : "Alerta Personalizada",
+      subtitle: customOrgName,
+      body,
+      orgName: customOrgName,
+      settings,
+      t,
+    }),
+    text: textLines.filter(Boolean).join("\n"),
+  };
 }
 
 function generateTemplate(templateType, data) {
@@ -714,6 +878,9 @@ function generateTemplate(templateType, data) {
         }),
       };
     }
+
+    case "custom_rule":
+      return buildCustomRuleEmail(data, data?.orgname, settings, t);
 
     default:
       throw new Error(`Tipo de plantilla no válido: ${templateType}`);
