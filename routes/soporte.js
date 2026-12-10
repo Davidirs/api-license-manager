@@ -14,23 +14,13 @@ const {
 } = require("../services/noc/nocOrgAccess");
 const { getMonitoringSnapshot } = require("../services/noc/nocSnapshotService");
 const { getWallboardCards } = require("../services/noc/nocWallboardService");
-const {
-  listGenesysTrunksWithSrtp,
-} = require("../services/noc/nocTrunksSrtpService");
-const {
-  listCertificateAuthorities,
-} = require("../services/noc/nocCertificatesService");
-const {
-  listDataActions,
-} = require("../services/noc/nocIntegrationsOAuthService");
+const { listGenesysTrunksWithSrtp } = require("../services/noc/nocTrunksSrtpService");
+const { listCertificateAuthorities } = require("../services/noc/nocCertificatesService");
+const { listDataActions } = require("../services/noc/nocIntegrationsOAuthService");
 const { diagnoseConversation } = require("../services/noc/nocDiagnosisService");
-const {
-  getFlowContainment,
-} = require("../services/noc/nocFlowContainmentService");
+const { getFlowContainment } = require("../services/noc/nocFlowContainmentService");
 const { queryAuditLogs } = require("../services/noc/nocAuditService");
-const {
-  getTelephonyDiagnostics,
-} = require("../services/noc/nocTelephonyDiagnosticsService");
+const { getTelephonyDiagnostics } = require("../services/noc/nocTelephonyDiagnosticsService");
 
 const soporteRouter = express.Router();
 
@@ -51,10 +41,7 @@ function nocRoute(handler) {
           error: { code: error.code, message: error.message },
         });
       }
-      console.error(
-        `❌ [soporte-noc] ${req.method} ${req.originalUrl}:`,
-        error,
-      );
+      console.error(`❌ [soporte-noc] ${req.method} ${req.originalUrl}:`, error);
       return res.status(500).json({
         success: false,
         code: "INTERNAL_ERROR",
@@ -73,12 +60,8 @@ soporteRouter.get(
   "/organizaciones",
   nocRoute(async (req, res) => {
     const forceRefresh = req.query.force === "1" || req.query.force === "true";
-    const search = String(req.query.search || "")
-      .trim()
-      .toLowerCase();
-    const region = String(req.query.region || "")
-      .trim()
-      .toLowerCase();
+    const search = String(req.query.search || "").trim().toLowerCase();
+    const region = String(req.query.region || "").trim().toLowerCase();
 
     const { orgs } = await getAccessibleInternalOrgs(req, { forceRefresh });
     let items = orgs.map(toPublicOrganization);
@@ -86,8 +69,7 @@ soporteRouter.get(
     if (region) {
       items = items.filter(
         (org) =>
-          org.region.toLowerCase() === region ||
-          org.regionDomain.toLowerCase() === region,
+          org.region.toLowerCase() === region || org.regionDomain.toLowerCase() === region,
       );
     }
     if (search) {
@@ -112,9 +94,7 @@ soporteRouter.get(
   "/wallboard",
   nocRoute(async (req, res) => {
     const force = req.query.force === "1" || req.query.force === "true";
-    const { orgs } = await getAccessibleInternalOrgs(req, {
-      forceRefresh: force,
-    });
+    const { orgs } = await getAccessibleInternalOrgs(req, { forceRefresh: force });
     const data = await getWallboardCards(orgs, { force });
     res.status(200).json({
       success: true,
@@ -236,14 +216,9 @@ soporteRouter.get(
       if (!res.writableEnded) controller.abort();
     });
     const { org } = await resolveAccessibleOrg(req, req.params.id);
-    const rawHours =
-      typeof req.query.windowHours === "string"
-        ? Number(req.query.windowHours)
-        : undefined;
+    const rawHours = typeof req.query.windowHours === "string" ? Number(req.query.windowHours) : undefined;
     const windowHours =
-      typeof rawHours === "number" && Number.isFinite(rawHours)
-        ? rawHours
-        : undefined;
+      typeof rawHours === "number" && Number.isFinite(rawHours) ? rawHours : undefined;
     const force = req.query.force === "1" || req.query.force === "true";
     const data = await getTelephonyDiagnostics(org, {
       windowHours,
