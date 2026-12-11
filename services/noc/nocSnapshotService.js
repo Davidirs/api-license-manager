@@ -4,11 +4,7 @@
 const { NocError } = require("./nocErrors");
 const { getTelemetrySnapshot } = require("./nocTelemetry");
 const { cachedNocQuery } = require("./nocGenesysClient");
-const {
-  getRealPresence,
-  getRealEdges,
-  getRealAnalytics,
-} = require("./nocMonitoringService");
+const { getRealPresence, getRealEdges, getRealAnalytics } = require("./nocMonitoringService");
 const { listGenesysTrunksWithSrtp } = require("./nocTrunksSrtpService");
 const { listCertificateAuthorities } = require("./nocCertificatesService");
 const { getIntegrationsAlerts } = require("./nocIntegrationsOAuthService");
@@ -81,10 +77,7 @@ async function getMonitoringSnapshot(org, { force = false } = {}) {
       if (edgesResult.status === "fulfilled") {
         edges = edgesResult.value;
         edgesAvailable = true;
-      } else if (
-        edgesResult.reason instanceof NocError &&
-        edgesResult.reason.statusCode === 403
-      ) {
+      } else if (edgesResult.reason instanceof NocError && edgesResult.reason.statusCode === 403) {
         edgesForbidden = true;
       }
 
@@ -136,12 +129,7 @@ async function getMonitoringSnapshot(org, { force = false } = {}) {
           concurrentChannels !== null &&
           trunk.maxConcurrentCalls &&
           trunk.maxConcurrentCalls > 0
-            ? Math.min(
-                100,
-                Math.round(
-                  (concurrentChannels / trunk.maxConcurrentCalls) * 100,
-                ),
-              )
+            ? Math.min(100, Math.round((concurrentChannels / trunk.maxConcurrentCalls) * 100))
             : null;
         return { concurrentChannels, saturationPercent };
       };
@@ -155,10 +143,7 @@ async function getMonitoringSnapshot(org, { force = false } = {}) {
           ) {
             return "Crítico";
           }
-          if (
-            !trunk.enabled ||
-            (saturationPercent !== null && saturationPercent >= 80)
-          ) {
+          if (!trunk.enabled || (saturationPercent !== null && saturationPercent >= 80)) {
             return "Degradado";
           }
           return "Operativo";
@@ -168,8 +153,7 @@ async function getMonitoringSnapshot(org, { force = false } = {}) {
       };
 
       const trunkStatuses = srtpTrunks.map((trunk) => {
-        const { concurrentChannels, saturationPercent } =
-          computeTrunkMetrics(trunk);
+        const { concurrentChannels, saturationPercent } = computeTrunkMetrics(trunk);
         return {
           trunk,
           concurrentChannels,
@@ -179,25 +163,19 @@ async function getMonitoringSnapshot(org, { force = false } = {}) {
       });
 
       const hasCriticalExternalTrunk = trunkStatuses.some(
-        ({ trunk, status }) =>
-          trunk.trunkType !== "EDGE" && status === "Crítico",
+        ({ trunk, status }) => trunk.trunkType !== "EDGE" && status === "Crítico",
       );
       const hasDegradedExternalTrunk = trunkStatuses.some(
-        ({ trunk, status }) =>
-          trunk.trunkType !== "EDGE" && status === "Degradado",
+        ({ trunk, status }) => trunk.trunkType !== "EDGE" && status === "Degradado",
       );
       const saturatedExternalTrunks = trunkStatuses.filter(
         ({ trunk, saturationPercent }) =>
-          trunk.trunkType === "EXTERNAL" &&
-          saturationPercent !== null &&
-          saturationPercent >= 80,
+          trunk.trunkType === "EXTERNAL" && saturationPercent !== null && saturationPercent >= 80,
       );
 
       const callFlowSaturated =
         analyticsAvailable &&
-        ((analytics.waiting > 0 &&
-          presenceAvailable &&
-          agents.available === 0) ||
+        ((analytics.waiting > 0 && presenceAvailable && agents.available === 0) ||
           analytics.longestWaitingSeconds >= 120 ||
           analytics.waiting >= 10);
 
@@ -210,10 +188,7 @@ async function getMonitoringSnapshot(org, { force = false } = {}) {
           ? "Crítico"
           : hasDegradedExternalTrunk || hasInactiveEdge || callFlowSaturated
             ? "Degradado"
-            : presenceAvailable ||
-                analyticsAvailable ||
-                trunksAvailable ||
-                edgesAvailable
+            : presenceAvailable || analyticsAvailable || trunksAvailable || edgesAvailable
               ? "Operativo"
               : "Sin datos";
 
@@ -366,19 +341,13 @@ async function getMonitoringSnapshot(org, { force = false } = {}) {
         overallStatus,
         summary: {
           waitingInteractions: analyticsAvailable ? analytics.waiting : 0,
-          maxWaitSeconds: analyticsAvailable
-            ? analytics.longestWaitingSeconds
-            : 0,
+          maxWaitSeconds: analyticsAvailable ? analytics.longestWaitingSeconds : 0,
           slaPercent: analyticsAvailable ? analytics.serviceLevel : null,
           interactingCalls: analyticsAvailable ? analytics.interacting : 0,
           inboundCalls: analyticsAvailable ? analytics.inbound : 0,
           outboundCalls: analyticsAvailable ? analytics.outbound : 0,
-          inboundRealTimeCalls: analyticsAvailable
-            ? analytics.inboundRealTime
-            : null,
-          outboundRealTimeCalls: analyticsAvailable
-            ? analytics.outboundRealTime
-            : null,
+          inboundRealTimeCalls: analyticsAvailable ? analytics.inboundRealTime : null,
+          outboundRealTimeCalls: analyticsAvailable ? analytics.outboundRealTime : null,
           realTimeCallsError: analyticsAvailable
             ? analytics.realTimeCallsError
             : analyticsFailureMessage,
@@ -391,9 +360,7 @@ async function getMonitoringSnapshot(org, { force = false } = {}) {
           mosAverage: analyticsAvailable ? analytics.mosAverage : null,
           jitterMs: null,
           latencyMs: analyticsAvailable ? analytics.latencyMs : null,
-          packetLossPercent: analyticsAvailable
-            ? analytics.packetLossPercent
-            : null,
+          packetLossPercent: analyticsAvailable ? analytics.packetLossPercent : null,
           sipTrunks: trunkStatuses.map(
             ({ trunk, concurrentChannels, saturationPercent, status }) => ({
               trunkId: trunk.trunkId,
@@ -426,10 +393,7 @@ async function getMonitoringSnapshot(org, { force = false } = {}) {
               name: "Genesys Cloud API",
               status: authError
                 ? "Crítico"
-                : presenceAvailable ||
-                    analyticsAvailable ||
-                    trunksAvailable ||
-                    edgesAvailable
+                : presenceAvailable || analyticsAvailable || trunksAvailable || edgesAvailable
                   ? "Operativo"
                   : "Sin datos",
               successPercent: telemetry.successPercent,

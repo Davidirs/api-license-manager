@@ -92,6 +92,15 @@ const bcrypt = require("bcryptjs");
 
 // Importar configuración de Firebase
 const { db } = require("./firebase");
+const { invalidateNocOrgCache } = require("./services/noc/nocOrgAccess");
+app.use((req, res, next) => {
+  if (req.method !== "GET" && /^\/api\/(setuser|organization|user)/.test(req.path)) {
+    res.on("finish", () => {
+      if (res.statusCode < 400) invalidateNocOrgCache();
+    });
+  }
+  next();
+});
 
 // Importar plantillas de correo
 const {
@@ -5466,6 +5475,10 @@ app.post("/api/firestore-test", requireAdmin, async (req, res) => {
     });
   }
 });
+
+// ==================== Centro de Operaciones NOC (/api/soporte) ====================
+const { soporteRouter } = require("./routes/soporte");
+app.use("/api/soporte", soporteRouter);
 
 // ==================== Errores no controlados ====================
 // Último manejador: errores lanzados por una ruta (o por express.json con un
