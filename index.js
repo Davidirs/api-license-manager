@@ -107,6 +107,26 @@ const {
 // Envío de correo por SMTP (IONOS). Sustituye a Resend.
 const { sendMail, verifyTransport, smtpConfig } = require("./utils/mailer");
 const { fetchOrgToken, isKnownRegion } = require("./utils/genesysRegions");
+const { getTrunksRealtime, getCertificatesRealtime } = require("./services/genesysRealtime");
+const { getDataActionsPerformance } = require("./services/genesysDataActions");
+const { fetchByocCloudEstimate } = require("./services/genesysBilling");
+const {
+  createEvaluationContext,
+  getOrgCustomAlertMetadata,
+  listCustomRules,
+  getCustomRuleById,
+  saveCustomRule,
+  setRuleSubscription,
+  deleteCustomRule,
+  evaluateSingleRule,
+} = require("./services/customAlertRules");
+const {
+  listSystemIssues,
+  setSystemIssueStatus,
+  deleteSystemIssue,
+  reportSystemIssue,
+  resolveSystemIssue,
+} = require("./utils/systemStatus");
 const { fetchOutboundCampaignAttempts } = require("./services/genesysBilling");
 // KPIs del informe y fair use (BYOC, outbound, IVR) calculados en el servidor.
 const {
@@ -598,6 +618,196 @@ app.post("/api/logout", (req, res) => {
   return res.status(200).json({ success: true, message: "Sesión cerrada." });
 });
 
+// ─── Vista multi-organización (supervisores y administradores) ──────────────
+//
+// Un supervisor ve, desde una sola pantalla, todas las organizaciones a las
+// que tiene acceso: las que comparten alguno de sus ambientes `thrusted` más la
+// suya propia (mismo criterio que /api/login). El administrador ve todas.
+//
+// Los datos de cada tarjeta se cargan con el token de la PROPIA organización
+// (sus clientId/clientSecret). Antes el panel usaba el token del `thrusted`
+// (p. ej. ESMT-DEV) y Genesys devolvía la suscripción de ESMT-DEV para todas.
+
+/** Normaliza `thrusted`: string simple, string con comas o array. */
+function normalizeThrustedList(thrusted) {
+  if (Array.isArray(thrusted)) {
+    return thrusted.map((s) => String(s).trim()).filter(Boolean);
+  }
+  if (typeof thrusted === "string" && thrusted.trim()) {
+    return thrusted.split(",").map((s) => s.trim()).filter(Boolean);
+  }
+  return [];
+}
+
+/**
+ * Organizaciones (documentos crudos, con credenciales) que puede ver quien
+ * llama. El rol y el ámbito salen siempre del usuario en Firestore, no del JWT,
+ * para que un cambio de ambientes o una desactivación aplique de inmediato.
+ */
+async function getAccessibleOrgDocs(req) {
+  const username = req.auth?.sub;
+  if (!username) return { userFound: null, docs: [] };
+
+  const userDoc = await db.collection("users").doc(username).get();
+  if (!userDoc.exists) return { userFound: null, docs: [] };
+  const userFound = userDoc.data();
+  if (userFound.active === false) return { userFound, docs: [] };
+
+  const orgsSnapshot = await db.collection("organizations").get();
+  if (userFound.role === "administrator") {
+    return { userFound, docs: orgsSnapshot.docs };
+  }
+  if (userFound.role !== "supervisor") return { userFound, docs: [] };
+
+  const thrustedSet = new Set(normalizeThrustedList(userFound.thrusted));
+  const docs = orgsSnapshot.docs.filter((doc) => {
+    const org = doc.data();
+    return thrustedSet.has(org.thrusted) || org.orgname === userFound.orgname;
+  });
+  return { userFound, docs };
+}
+
+/** Busca una org accesible por orgId (campo o id del documento). */
+async function findAccessibleOrg(req, orgId) {
+  const { userFound, docs } = await getAccessibleOrgDocs(req);
+  const doc = docs.find((d) => d.id === orgId || d.data().orgId === orgId);
+  return { userFound, doc };
+}
+
+// Listado de organizaciones accesibles (sin credenciales).
+app.get(
+  "/api/supervisor/orgs",
+  requireRole("supervisor", "administrator"),
+  async (req, res) => {
+    try {
+      const { docs } = await getAccessibleOrgDocs(req);
+      const orgs = docs
+        .map((doc) => {
+          const clean = sanitizeOrg({ ...doc.data() });
+          return {
+            orgId: clean.orgId || doc.id,
+            orgname: clean.orgname || doc.id,
+            region: clean.region || "us-east-1",
+            thrusted: clean.thrusted || "",
+            active: clean.active !== false,
+            hasCredentials: clean.hasCredentials,
+            criticalMetrics: clean.criticalMetrics || [],
+          };
+        })
+        .sort((a, b) => String(a.orgname).localeCompare(String(b.orgname)));
+      return res.status(200).json({ success: true, orgs });
+    } catch (error) {
+      console.error("❌ Error en GET /api/supervisor/orgs:", error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  },
+);
+
+// Token de Genesys de UNA organización, para cargar sus datos en la tarjeta.
+app.post(
+  "/api/supervisor/org-token",
+  requireRole("supervisor", "administrator"),
+  async (req, res) => {
+    try {
+      const { orgId } = req.body || {};
+      if (!orgId) {
+        return res.status(400).json({ success: false, message: "orgId requerido." });
+      }
+      const { doc } = await findAccessibleOrg(req, orgId);
+      if (!doc) {
+        return res.status(403).json({
+          success: false,
+          message: "No tienes acceso a esta organización.",
+        });
+      }
+      const org = doc.data();
+      if (!org.clientId || !org.clientSecret) {
+        return res.status(422).json({
+          success: false,
+          code: "NO_CREDENTIALS",
+          message: `La organización "${org.orgname}" no tiene credenciales configuradas.`,
+        });
+      }
+      const token = await getTokenForRegion(org.clientId, org.clientSecret, org.region);
+      return res.status(200).json({
+        success: true,
+        token,
+        orgId: org.orgId || doc.id,
+        orgname: org.orgname,
+        region: org.region || "us-east-1",
+      });
+    } catch (error) {
+      console.error("❌ Error en POST /api/supervisor/org-token:", error);
+      return res.status(502).json({
+        success: false,
+        message: "No se pudo obtener el token de la organización. Verifique sus credenciales.",
+      });
+    }
+  },
+);
+
+// "Supervisar": cambia la sesión a la organización elegida, igual que si el
+// supervisor hubiera iniciado sesión en ella (nuevo JWT con su orgname/orgId).
+app.post(
+  "/api/supervisor/switch",
+  requireRole("supervisor", "administrator"),
+  async (req, res) => {
+    try {
+      const { orgId } = req.body || {};
+      if (!orgId) {
+        return res.status(400).json({ success: false, message: "orgId requerido." });
+      }
+      const { userFound, doc } = await findAccessibleOrg(req, orgId);
+      if (!userFound || !doc) {
+        return res.status(403).json({
+          success: false,
+          message: "No tienes acceso a esta organización.",
+        });
+      }
+      const org = doc.data();
+      if (!org.clientId || !org.clientSecret) {
+        return res.status(422).json({
+          success: false,
+          code: "NO_CREDENTIALS",
+          message: `La organización "${org.orgname}" no tiene credenciales configuradas.`,
+        });
+      }
+      const orgToken = await getTokenForRegion(org.clientId, org.clientSecret, org.region);
+
+      const userResponse = sanitizeUser(userFound);
+      userResponse.orgname = org.orgname;
+      userResponse.orgId = org.orgId || doc.id;
+      userResponse.region = org.region || userFound.region;
+      userResponse.orgToken = orgToken;
+      userResponse.aiEnabled = org.aiEnabled !== false;
+      userResponse.whatsappEnabled = isOrgWhatsappEnabled(org);
+
+      const sessionToken = signSession({
+        username: req.auth.sub,
+        role: userFound.role,
+        orgname: userResponse.orgname,
+        orgId: userResponse.orgId,
+      });
+
+      logEvent({
+        type: EVENT.ORG_SUPERVISE,
+        req,
+        orgname: userResponse.orgname,
+        orgId: userResponse.orgId,
+        role: userFound.role,
+        success: true,
+        message: `Entró a supervisar "${userResponse.orgname}".`,
+        detail: { desde: req.auth?.orgname || null },
+      });
+
+      return res.status(200).json({ success: true, user: userResponse, sessionToken });
+    } catch (error) {
+      console.error("❌ Error en POST /api/supervisor/switch:", error);
+      return res.status(500).json({ success: false, message: error.message });
+    }
+  },
+);
+
 app.post("/api/token", requireAdmin, async (req, res) => {
   try {
     const { clientId, clientSecret, region } = req.body;
@@ -707,6 +917,13 @@ const {
   resolveDailyLimit,
 } = require("./utils/whaibot");
 const { whatsappText } = require("./utils/whatsappMessages");
+const {
+  collectNotifications,
+  markNotifications,
+  listAnnouncements,
+  saveAnnouncement,
+  deleteAnnouncement,
+} = require("./utils/inAppNotifications");
 const { sanitizeQuietHours } = require("./utils/quietHours");
 const {
   getPlatformAlertSettings,
@@ -1025,19 +1242,50 @@ app.post("/api/subscriptionoverview", async (req, res) => {
 
     const overviewUrl = `${regionUrl}/api/v2/billing/subscriptionoverview?periodEndingTimestamp=${timestamp}`;
     const orgUrl = `${regionUrl}/api/v2/organizations/me`;
+    const periodsUrl = `${regionUrl}/api/v2/billing/periods`;
 
-    // Ejecutar overview + org en paralelo para reducir latencia
-    let overviewRes, orgRes;
+    // Ejecutar overview + org (+ periods si aún no tenemos periodOverride) en paralelo
+    let overviewRes, orgRes, periodsRes;
     try {
-      [overviewRes, orgRes] = await Promise.all([
+      [overviewRes, orgRes, periodsRes] = await Promise.all([
         fetchWithTimeout(overviewUrl, { method: "GET", headers: genesysHeaders }),
         fetchWithTimeout(orgUrl, { method: "GET", headers: genesysHeaders }),
+        periodOverride
+          ? Promise.resolve(null)
+          : fetchWithTimeout(periodsUrl, { method: "GET", headers: genesysHeaders }).catch(() => null),
       ]);
     } catch (e) {
       return res.status(504).json({
         success: false,
         error: "Timeout al consultar Genesys Cloud. Intente de nuevo.",
       });
+    }
+
+    if (!periodOverride && periodsRes && periodsRes.ok) {
+      try {
+        const pData = await periodsRes.json();
+        const pList = pData.entities || pData.periods || pData || [];
+        if (Array.isArray(pList) && pList.length > 0) {
+          pList.sort((a, b) => new Date(b.startDate) - new Date(a.startDate));
+          if (actualEndDate === "current") {
+            periodOverride =
+              pList.find((p) => {
+                const s = Date.parse(p.startDate);
+                const e = Date.parse(p.endDate);
+                return !Number.isNaN(s) && !Number.isNaN(e) && timestamp >= s && timestamp <= e;
+              }) || pList[0];
+          } else {
+            periodOverride = pList.find((p) => {
+              const s = Date.parse(p.startDate);
+              const e = Date.parse(p.endDate);
+              if (Number.isNaN(e)) return false;
+              return Math.abs(e - timestamp) < 24 * 60 * 60 * 1000 || (!Number.isNaN(s) && timestamp >= s && timestamp <= e);
+            }) || null;
+          }
+        }
+      } catch {
+        // Si falla el parseo de periods, se mantiene el fallback de setUTCMonth(-1)
+      }
     }
 
     if (!overviewRes.ok) {
@@ -1179,9 +1427,14 @@ async function genesysAccessForSession(req) {
     if (!snapshot.empty) orgDoc = snapshot.docs[0];
   }
 
+  return genesysAccessForOrgDoc(orgDoc);
+}
+
+/** Token (cacheado) y región de Genesys de un documento de `organizations`. */
+async function genesysAccessForOrgDoc(orgDoc) {
   const org = orgDoc?.data();
   if (!org || !org.clientId || !org.clientSecret) {
-    const error = new Error("La organización de la sesión no tiene credenciales de Genesys configuradas.");
+    const error = new Error("La organización no tiene credenciales de Genesys configuradas.");
     error.status = 404;
     error.expose = true;
     throw error;
@@ -1193,9 +1446,22 @@ async function genesysAccessForSession(req) {
   if (cached && cached.expiresAt > Date.now()) {
     return { token: cached.accessToken, region };
   }
-  const fresh = await fetchOrgToken(org.clientId, org.clientSecret, region);
+  const fresh = await fetchOrgToken(org.clientId, org.clientSecret, region).catch((err) => {
+    reportSystemIssue({
+      orgId: orgDoc.id,
+      orgname: org.orgname || orgDoc.id,
+      issueKey: "genesys_oauth",
+      category: "credentials",
+      endpoint: "POST /oauth/token",
+      statusCode: Number(err.status) || 401,
+      missingPermissions: [],
+      message: `Error de autenticación OAuth con Genesys Cloud: ${err.message}`,
+    });
+    throw err;
+  });
+  resolveSystemIssue(orgDoc.id, "genesys_oauth");
   sessionOrgTokenCache.set(cacheKey, fresh);
-  return { token: fresh.accessToken, region };
+  return { token: fresh.accessToken, region, orgId: orgDoc.id, orgname: org.orgname || orgDoc.id };
 }
 
 /**
@@ -4149,6 +4415,100 @@ app.post("/api/whatsapp/number/remove", async (req, res) => {
   }
 });
 
+// ==================== Notificaciones en la interfaz ====================
+// Campana del dashboard: reglas del sistema + avisos del administrador.
+// Ver utils/inAppNotifications.js.
+
+app.get("/api/notifications", async (req, res) => {
+  try {
+    const userDoc = await sessionUserDoc(req);
+    if (!userDoc) return res.status(200).json({ success: true, notifications: [], unread: 0 });
+    const orgDoc = await findOrgDoc(req.auth?.orgId);
+    const notifications = await collectNotifications({
+      username: userDoc.id,
+      role: req.auth?.role,
+      user: userDoc.data(),
+      org: orgDoc ? orgDoc.data() : null,
+      orgId: orgDoc ? orgDoc.data().orgId || orgDoc.id : req.auth?.orgId || null,
+    });
+    return res.status(200).json({
+      success: true,
+      notifications,
+      unread: notifications.filter((n) => !n.read).length,
+    });
+  } catch (error) {
+    console.error("❌ Error en GET /api/notifications:", error);
+    return res.status(500).json({ success: false, message: "Error interno del servidor", detail: error.message });
+  }
+});
+
+// { ids: [...] } → leídas.
+app.post("/api/notifications/read", async (req, res) => {
+  try {
+    const count = await markNotifications(req.auth?.sub, req.body?.ids, "read");
+    return res.status(200).json({ success: true, count });
+  } catch (error) {
+    console.error("❌ Error en POST /api/notifications/read:", error);
+    return res.status(500).json({ success: false, message: "Error interno del servidor" });
+  }
+});
+
+// { id } → descartada: no vuelve a mostrarse.
+app.post("/api/notifications/dismiss", async (req, res) => {
+  try {
+    const count = await markNotifications(req.auth?.sub, req.body?.id, "dismissed");
+    return res.status(200).json({ success: true, count });
+  } catch (error) {
+    console.error("❌ Error en POST /api/notifications/dismiss:", error);
+    return res.status(500).json({ success: false, message: "Error interno del servidor" });
+  }
+});
+
+// Avisos del administrador (Configuración > Avisos).
+app.get("/api/announcements", requireAdmin, async (req, res) => {
+  try {
+    return res.status(200).json({ success: true, announcements: await listAnnouncements() });
+  } catch (error) {
+    console.error("❌ Error en GET /api/announcements:", error);
+    return res.status(500).json({ success: false, message: "Error interno del servidor" });
+  }
+});
+
+// Crear ({ ...aviso }) o actualizar ({ id, ...aviso }).
+app.post("/api/announcements", requireAdmin, async (req, res) => {
+  try {
+    const { id, ...input } = req.body || {};
+    const announcement = await saveAnnouncement(id, input, req.auth?.sub);
+    logEvent({
+      type: EVENT.ANNOUNCEMENT_SAVED,
+      req,
+      target: announcement.id,
+      message: `Aviso "${announcement.title.es || announcement.title.en || announcement.title.pt}" ${id ? "actualizado" : "creado"}.`,
+      detail: { roles: announcement.roles, organizaciones: announcement.orgIds, activo: announcement.active },
+    });
+    return res.status(200).json({ success: true, announcement });
+  } catch (error) {
+    // Los errores de validación llegan con mensaje legible.
+    return res.status(400).json({ success: false, message: error.message });
+  }
+});
+
+app.delete("/api/announcements/:id", requireAdmin, async (req, res) => {
+  try {
+    await deleteAnnouncement(req.params.id);
+    logEvent({
+      type: EVENT.ANNOUNCEMENT_DELETED,
+      req,
+      target: req.params.id,
+      message: "Aviso eliminado.",
+    });
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    console.error("❌ Error en DELETE /api/announcements:", error);
+    return res.status(500).json({ success: false, message: "Error interno del servidor" });
+  }
+});
+
 // ==================== Alertas de la plataforma ====================
 // Contacto que recibe los errores de License Manager (correo y, si falla,
 // WhatsApp). Ver utils/platformAlerts.js.
@@ -4614,6 +4974,463 @@ app.get("/api/reports/ivr-divisions", async (req, res) => {
       success: false,
       error: error.message || "Error interno del servidor"
     });
+  }
+});
+
+// ==================== Tiempo real ====================
+// Vista "Tiempo real" del dashboard. Usa la organización de la sesión (JWT) y
+// sus credenciales OAuth, no un token de Genesys enviado por el navegador. Cada
+// panel tiene su endpoint; la lógica vive en services/genesysRealtime.js.
+function realtimeHandler(loader) {
+  return async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try {
+      const { token, region, orgId, orgname } = await genesysAccessForSession(req);
+      const resolvedOrgId = orgId || req.auth?.orgId;
+      const resolvedOrgname = orgname || req.auth?.orgname || resolvedOrgId;
+      const cacheKey = `${resolvedOrgId || resolvedOrgname}:${region}`;
+      const data = await loader({
+        token,
+        region,
+        cacheKey,
+        orgId: resolvedOrgId,
+        orgname: resolvedOrgname,
+        query: req.query,
+      });
+      return res.status(200).json({ success: true, ...data });
+    } catch (error) {
+      const status = Number(error.status) || 500;
+      if (status >= 500) console.error(`❌ [realtime] ${req.path}:`, error);
+      return res.status(status).json({
+        success: false,
+        code: error.code || undefined,
+        error: error.expose ? error.message : "Error interno del servidor",
+      });
+    }
+  };
+}
+
+app.get("/api/realtime/trunks", realtimeHandler(getTrunksRealtime));
+app.get("/api/realtime/certificates", realtimeHandler(getCertificatesRealtime));
+
+// ==================== Data Actions ====================
+// Rendimiento de las Data Actions de la org de la sesión para un día
+// (?date=YYYY-MM-DD&timezone=America/Bogota). Ver services/genesysDataActions.js.
+app.get(
+  "/api/data-actions/performance",
+  realtimeHandler(({ token, region, cacheKey, orgId, orgname, query }) =>
+    getDataActionsPerformance({
+      token,
+      region,
+      cacheKey,
+      orgId,
+      orgname,
+      date: query.date ? String(query.date) : undefined,
+      timezone: query.timezone ? String(query.timezone) : undefined,
+    }),
+  ),
+);
+
+app.get(
+  "/api/byoc-voice/current-estimate",
+  realtimeHandler(async ({ token, region, orgId, orgname, query }) => {
+    try {
+      const result = await fetchByocCloudEstimate({
+        token,
+        region,
+        startDate: query.startDate ? String(query.startDate) : undefined,
+        endDate: query.endDate ? String(query.endDate) : undefined,
+      });
+      if (orgId) resolveSystemIssue(orgId, "byoc_voice_analytics");
+      return result;
+    } catch (error) {
+      if (Number(error.status) === 403 && orgId) {
+        reportSystemIssue({
+          orgId,
+          orgname,
+          issueKey: "byoc_voice_analytics",
+          category: "permissions",
+          endpoint: "POST /api/v2/analytics/conversations/aggregates/query",
+          statusCode: 403,
+          missingPermissions: ["analytics:conversationAggregate:view"],
+          message: "El cliente OAuth no tiene permiso de Analytics para estimar consumo BYOC Cloud.",
+        });
+        error.code = "MISSING_PERMISSIONS";
+      }
+      error.expose = true;
+      throw error;
+    }
+  }),
+);
+
+// Resumen de troncales de UNA org para las tarjetas de /supervisor y /admin.
+app.get(
+  "/api/supervisor/org-trunks",
+  requireRole("supervisor", "administrator"),
+  async (req, res) => {
+    res.set("Cache-Control", "no-store");
+    try {
+      const orgId = String(req.query.orgId || "");
+      if (!orgId) {
+        return res.status(400).json({ success: false, error: "orgId requerido." });
+      }
+      const { doc } = await findAccessibleOrg(req, orgId);
+      if (!doc) {
+        return res.status(403).json({ success: false, error: "No tienes acceso a esta organización." });
+      }
+      const { token, region } = await genesysAccessForOrgDoc(doc);
+      const orgname = doc.data()?.orgname || doc.id;
+      const data = await getTrunksRealtime({
+        token,
+        region,
+        cacheKey: `${doc.id}:${region}`,
+        orgId: doc.id,
+        orgname,
+      });
+      return res.status(200).json({
+        success: true,
+        totals: data.totals,
+        analyticsForbidden: Boolean(data.analyticsForbidden),
+        eventTime: data.eventTime,
+        metricsEventTime: data.metricsEventTime,
+      });
+    } catch (error) {
+      const status = Number(error.status) || 500;
+      if (status >= 500) console.error("❌ [supervisor] org-trunks:", error);
+      return res.status(status).json({
+        success: false,
+        code: error.code || undefined,
+        error: error.expose ? error.message : "Error interno del servidor",
+      });
+    }
+  },
+);
+
+// ==================== Status del Sistema (Solo Admin) ====================
+app.get("/api/admin/system-status", requireAdmin, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    const status = req.query.status ? String(req.query.status) : "all";
+    const orgId = req.query.orgId ? String(req.query.orgId) : undefined;
+    const allIssues = await listSystemIssues({ status: "all", orgId });
+    const counts = allIssues.reduce(
+      (acc, item) => {
+        acc.total += 1;
+        if (item.status === "resolved") acc.resolved += 1;
+        else acc.open += 1;
+        return acc;
+      },
+      { open: 0, resolved: 0, total: 0 },
+    );
+    const issues =
+      status === "all" ? allIssues : allIssues.filter((i) => i.status === status);
+    return res.status(200).json({ success: true, issues, counts });
+  } catch (error) {
+    console.error("❌ [admin] GET /api/admin/system-status:", error);
+    return res.status(500).json({ success: false, error: "Error interno del servidor" });
+  }
+});
+
+app.patch("/api/admin/system-status/:id", requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const nextStatus = req.body?.status === "open" ? "open" : "resolved";
+    const updated = await setSystemIssueStatus(id, nextStatus, req.auth?.sub || "admin");
+    if (!updated) {
+      return res.status(404).json({ success: false, error: "Incidencia no encontrada." });
+    }
+    return res.status(200).json({ success: true, issue: updated });
+  } catch (error) {
+    console.error("❌ [admin] PATCH /api/admin/system-status:", error);
+    return res.status(500).json({ success: false, error: "Error interno del servidor" });
+  }
+});
+
+app.delete("/api/admin/system-status/:id", requireAdmin, async (req, res) => {
+  try {
+    await deleteSystemIssue(req.params.id);
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    console.error("❌ [admin] DELETE /api/admin/system-status:", error);
+    return res.status(500).json({ success: false, error: "Error interno del servidor" });
+  }
+});
+
+// ==================== Notificaciones Personalizadas ====================
+// Accesibles por `administrator`, `supervisor` (en sus orgs) y `client` (sólo en su propia org),
+// registrando trazabilidad completa de quién y cuándo hizo cada cambio.
+
+async function resolveOrgForCustomAlerts(req, requestedOrgId) {
+  const username = req.auth?.sub;
+  if (!username) {
+    const err = new Error("Sesión requerida.");
+    err.status = 401;
+    throw err;
+  }
+
+  const userSnap = await db.collection("users").doc(String(username)).get();
+  if (!userSnap.exists || userSnap.data()?.active === false) {
+    const err = new Error("Usuario no autorizado o inactivo.");
+    err.status = 403;
+    throw err;
+  }
+
+  const userData = userSnap.data();
+  const role = userData.role || req.auth?.role || "client";
+  const actor = { username: String(username), role };
+
+  if (role === "administrator" || role === "supervisor") {
+    const candidate = String(requestedOrgId || req.auth?.orgId || userData.orgId || userData.orgname || "").trim();
+    if (!candidate) {
+      const err = new Error("Selecciona una organización.");
+      err.status = 400;
+      throw err;
+    }
+    const { doc } = await findAccessibleOrg(req, candidate);
+    if (!doc) {
+      // Buscar también por orgname si se pasó nombre corto
+      const { docs } = await getAccessibleOrgDocs(req);
+      const byName = docs.find((d) => d.data()?.orgname === candidate);
+      if (!byName) {
+        const err = new Error("No tienes acceso a esta organización.");
+        err.status = 403;
+        throw err;
+      }
+      return { actor, orgDoc: byName };
+    }
+    return { actor, orgDoc: doc };
+  }
+
+  // Rol cliente: únicamente su propia organización
+  let orgDoc = null;
+  const ownId = req.auth?.orgId || userData.orgId;
+  const ownName = req.auth?.orgname || userData.orgname;
+  if (ownId) {
+    const direct = await db.collection("organizations").doc(String(ownId)).get();
+    if (direct.exists) orgDoc = direct;
+  }
+  if (!orgDoc && ownName) {
+    const byName = await db.collection("organizations").where("orgname", "==", String(ownName)).limit(1).get();
+    if (!byName.empty) orgDoc = byName.docs[0];
+  }
+  if (!orgDoc) {
+    const err = new Error("No se encontró la organización asociada a tu usuario.");
+    err.status = 404;
+    throw err;
+  }
+
+  const cleanRequested = String(requestedOrgId || "").trim();
+  if (
+    cleanRequested &&
+    cleanRequested !== orgDoc.id &&
+    cleanRequested !== orgDoc.data()?.orgId &&
+    cleanRequested !== orgDoc.data()?.orgname
+  ) {
+    const err = new Error("Solo puedes gestionar notificaciones personalizadas de tu propia organización.");
+    err.status = 403;
+    throw err;
+  }
+
+  return { actor, orgDoc };
+}
+
+app.get("/api/custom-alerts", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    const { actor, orgDoc } = await resolveOrgForCustomAlerts(req, req.query.orgId);
+    const orgData = orgDoc.data() || {};
+    const rules = await listCustomRules(orgDoc.id);
+    return res.status(200).json({
+      success: true,
+      currentUser: actor.username,
+      org: {
+        orgId: orgDoc.id,
+        orgname: orgData.orgname || orgDoc.id,
+        whatsappEnabled: orgData.whatsappEnabled === true,
+      },
+      rules,
+    });
+  } catch (error) {
+    const status = Number(error.status) || 500;
+    return res.status(status).json({ success: false, error: error.message || "Error al listar reglas" });
+  }
+});
+
+app.get("/api/custom-alerts/metadata", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  try {
+    const { orgDoc } = await resolveOrgForCustomAlerts(req, req.query.orgId);
+    const { token, region } = await genesysAccessForOrgDoc(orgDoc);
+    const orgData = orgDoc.data() || {};
+    const metadata = await getOrgCustomAlertMetadata({
+      orgId: orgDoc.id,
+      orgname: orgData.orgname || orgDoc.id,
+      region,
+      token,
+    });
+    return res.status(200).json({
+      success: true,
+      org: {
+        orgId: orgDoc.id,
+        orgname: orgData.orgname || orgDoc.id,
+        whatsappEnabled: orgData.whatsappEnabled === true,
+      },
+      ...metadata,
+    });
+  } catch (error) {
+    const status = Number(error.status) || 500;
+    return res.status(status).json({ success: false, error: error.message || "Error cargando metadatos de Genesys" });
+  }
+});
+
+app.post("/api/custom-alerts", async (req, res) => {
+  try {
+    const { actor, orgDoc } = await resolveOrgForCustomAlerts(req, req.body?.orgId || req.query.orgId);
+    const orgData = orgDoc.data() || {};
+    const rule = await saveCustomRule({
+      orgId: orgDoc.id,
+      orgname: orgData.orgname || orgDoc.id,
+      payload: req.body,
+      actor,
+      req,
+    });
+
+    // Evaluar estado inicial sin enviar alerta para poblar `state.lastItems` inmediatamente
+    try {
+      const { token, region } = await genesysAccessForOrgDoc(orgDoc);
+      const ctx = createEvaluationContext({
+        orgId: orgDoc.id,
+        orgname: orgData.orgname || orgDoc.id,
+        region,
+        token,
+      });
+      const evaluated = await evaluateSingleRule({
+        rule: { ...rule, enabled: false },
+        ctx,
+        orgWhatsappEnabled: orgData.whatsappEnabled === true,
+        sendTest: false,
+        persistState: true,
+      });
+      rule.state = evaluated.state;
+    } catch (evalErr) {
+      console.warn("⚠️ [CustomRules] Evaluación inicial omitida:", evalErr.message);
+    }
+
+    return res.status(201).json({ success: true, rule });
+  } catch (error) {
+    const status = Number(error.status) || 400;
+    return res.status(status).json({ success: false, error: error.message });
+  }
+});
+
+app.put("/api/custom-alerts/:id", async (req, res) => {
+  try {
+    const existing = await getCustomRuleById(req.params.id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: "La regla no existe." });
+    }
+    const { actor, orgDoc } = await resolveOrgForCustomAlerts(req, existing.orgId);
+    const orgData = orgDoc.data() || {};
+    const rule = await saveCustomRule({
+      id: req.params.id,
+      orgId: orgDoc.id,
+      orgname: orgData.orgname || orgDoc.id,
+      payload: req.body,
+      actor,
+      req,
+    });
+
+    try {
+      const { token, region } = await genesysAccessForOrgDoc(orgDoc);
+      const ctx = createEvaluationContext({
+        orgId: orgDoc.id,
+        orgname: orgData.orgname || orgDoc.id,
+        region,
+        token,
+      });
+      const evaluated = await evaluateSingleRule({
+        rule: { ...rule, enabled: false },
+        ctx,
+        orgWhatsappEnabled: orgData.whatsappEnabled === true,
+        sendTest: false,
+        persistState: true,
+      });
+      rule.state = evaluated.state;
+    } catch (evalErr) {
+      console.warn("⚠️ [CustomRules] Re-evaluación tras edición omitida:", evalErr.message);
+    }
+
+    return res.status(200).json({ success: true, rule });
+  } catch (error) {
+    const status = Number(error.status) || 400;
+    return res.status(status).json({ success: false, error: error.message });
+  }
+});
+
+app.delete("/api/custom-alerts/:id", async (req, res) => {
+  try {
+    const existing = await getCustomRuleById(req.params.id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: "La regla no existe." });
+    }
+    const { actor, orgDoc } = await resolveOrgForCustomAlerts(req, existing.orgId);
+    await deleteCustomRule({ id: req.params.id, orgId: orgDoc.id, actor, req });
+    return res.status(200).json({ success: true });
+  } catch (error) {
+    const status = Number(error.status) || 400;
+    return res.status(status).json({ success: false, error: error.message });
+  }
+});
+
+app.post("/api/custom-alerts/:id/subscribe", async (req, res) => {
+  try {
+    const existing = await getCustomRuleById(req.params.id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: "La regla no existe." });
+    }
+    const { actor, orgDoc } = await resolveOrgForCustomAlerts(req, existing.orgId);
+    const subscribed = Boolean(req.body?.subscribed);
+    const updated = await setRuleSubscription({
+      id: req.params.id,
+      orgId: orgDoc.id,
+      subscribed,
+      actor,
+    });
+    return res.status(200).json({ success: true, rule: updated, subscribed });
+  } catch (error) {
+    const status = Number(error.status) || 400;
+    return res.status(status).json({ success: false, error: error.message });
+  }
+});
+
+app.post("/api/custom-alerts/:id/evaluate", async (req, res) => {
+  try {
+    const existing = await getCustomRuleById(req.params.id);
+    if (!existing) {
+      return res.status(404).json({ success: false, error: "La regla no existe." });
+    }
+    const { actor, orgDoc } = await resolveOrgForCustomAlerts(req, existing.orgId);
+    const orgData = orgDoc.data() || {};
+    const { token, region } = await genesysAccessForOrgDoc(orgDoc);
+    const ctx = createEvaluationContext({
+      orgId: orgDoc.id,
+      orgname: orgData.orgname || orgDoc.id,
+      region,
+      token,
+    });
+    const sendTest = req.body?.sendTest === true;
+    const result = await evaluateSingleRule({
+      rule: existing,
+      ctx,
+      orgWhatsappEnabled: orgData.whatsappEnabled === true,
+      sendTest,
+      testUsername: actor.username,
+      persistState: true,
+    });
+    return res.status(200).json({ success: true, ...result });
+  } catch (error) {
+    const status = Number(error.status) || 500;
+    return res.status(status).json({ success: false, error: error.message });
   }
 });
 

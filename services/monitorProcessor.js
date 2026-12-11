@@ -10,6 +10,8 @@ const {
   fetchCurrentPeriod,
   fetchBillingOverview,
   fetchOutboundAttempts,
+  fetchBillableUsage,
+  extractOveruseUsersByLicense,
   periodIdFromPeriod,
   toDateOnly,
   todayUtc,
@@ -25,6 +27,7 @@ const {
   thresholdFor,
 } = require("../utils/monitorMetrics");
 const { normalizeLanguage } = require("../utils/emailI18n");
+const { listCustomRules, processOrgCustomRules } = require("./customAlertRules");
 
 // Ventana para reintentar el reporte final si el envío del día siguiente falló.
 const FINAL_REPORT_WINDOW_DAYS = Number(process.env.MONITOR_FINAL_REPORT_WINDOW_DAYS) || 5;
@@ -276,8 +279,11 @@ async function processOrgMonitor(jobData) {
   };
 
   if (users.length === 0) {
-    summary.skipped.push("sin usuarios notificables");
-    return summary;
+    const activeCustom = (await listCustomRules(orgId).catch(() => [])).filter((r) => r.enabled !== false);
+    if (activeCustom.length === 0) {
+      summary.skipped.push("sin usuarios notificables ni reglas personalizadas");
+      return summary;
+    }
   }
 
   const token = await getOrgToken(jobData);
@@ -309,6 +315,31 @@ async function processOrgMonitor(jobData) {
   const evaluations = new Map();
   const nextThresholdState = { ...thresholdState };
 
+  let cachedOveruseDetails = null;
+  const getOveruseDetails = async () => {
+    if (cachedOveruseDetails !== null) return cachedOveruseDetails;
+    const hasLicenseOveruse = [...(client.licencias || []), ...(client.addons || [])].some(
+      (l) => Number(l.overageQuantity || 0) > 0 || Number(l.usageQuantity || 0) > Number(l.prepayQuantity || 0),
+    );
+    if (!hasLicenseOveruse) {
+      cachedOveruseDetails = [];
+      return cachedOveruseDetails;
+    }
+    try {
+      const billableUsage = await fetchBillableUsage(
+        token,
+        region,
+        client.facturacion?.inicio,
+        client.facturacion?.final,
+      );
+      cachedOveruseDetails = extractOveruseUsersByLicense(client, billableUsage);
+    } catch (error) {
+      console.warn(`[Monitor] ${orgname}: no se pudo obtener detalle de sobreuso (${error.message})`);
+      cachedOveruseDetails = [];
+    }
+    return cachedOveruseDetails;
+  };
+
   for (const threshold of thresholds) {
     const evaluation = evaluateOrg(client, extras, threshold);
     evaluations.set(threshold, evaluation);
@@ -329,6 +360,7 @@ async function processOrgMonitor(jobData) {
     const groups = recipientsByLanguage(usersForThreshold);
 
     if (decision.action === "alert") {
+      const overuseDetails = await getOveruseDetails();
       for (const [lang, recipients] of groups) {
         await enqueueEmail(
           "alert",
@@ -340,6 +372,7 @@ async function processOrgMonitor(jobData) {
             estimatedCost: evaluation.estimatedCost,
             periodClosed: current.periodClosed,
             projection: buildProjection(client, evaluation.kpis),
+            overuseDetails,
             lang,
           },
           recipients,
@@ -352,7 +385,7 @@ async function processOrgMonitor(jobData) {
         await notifyWhatsapp(
           "alert",
           user,
-          { client, critical: evaluation.critical, threshold },
+          { client, critical: evaluation.critical, threshold, overuseDetails },
           `alert:${orgId}:${threshold}:${shortHash(evaluation.signature)}`,
         );
       }
@@ -515,6 +548,21 @@ async function processOrgMonitor(jobData) {
     await enqueueEmail("current", payload, recipients, true, { dedupeKey });
     await notifyWhatsapp("current", user, payload, dedupeKey);
     summary.currentReports += 1;
+  }
+
+  // ── Reglas personalizadas por organización ────────────────────────────────
+  try {
+    const customSummary = await processOrgCustomRules({
+      orgId,
+      orgname,
+      region,
+      token,
+      client,
+      orgWhatsappEnabled,
+    });
+    summary.customRules = customSummary;
+  } catch (error) {
+    console.error(`[Monitor] ${orgname}: error en reglas personalizadas (${error.message})`);
   }
 
   // ── Persistencia del estado ───────────────────────────────────────────────

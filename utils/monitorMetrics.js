@@ -204,11 +204,17 @@ function buildKpis(clientData = {}, extras = {}) {
     );
   }
 
-  if (clientData.iaTokens) {
+  if (
+    clientData.iaTokens &&
+    (clientData.iaTokens.name ||
+      toNumber(clientData.iaTokens.usageQuantity) > 0 ||
+      toNumber(clientData.iaTokens.prepayQuantity) > 0 ||
+      toNumber(clientData.iaTokens.incluido) > 0)
+  ) {
     kpis.push(
       makeKpi({
         key: "ia-tokens",
-        name: "IA Tokens",
+        name: "Unidades de Experiencia",
         category: "tokens",
         used: clientData.iaTokens.usageQuantity,
         committed: clientData.iaTokens.prepayQuantity,

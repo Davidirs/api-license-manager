@@ -85,10 +85,10 @@ const MESSAGES = {
     "category.licencia": "Licencias",
     "category.addon": "Add-ons",
     "category.recurso": "Recursos",
-    "category.ai": "AI Experience",
+    "category.ai": "Unidades de Experiencia",
     "category.dispositivo": "Dispositivos",
     "category.almacenamiento": "Almacenamiento",
-    "category.tokens": "IA Tokens",
+    "category.tokens": "Experience Units",
     "category.fairuse": "Fair Use (Voz y Outbound)",
 
     // Plantilla: reporte actual
@@ -217,10 +217,10 @@ const MESSAGES = {
     "category.licencia": "Licenses",
     "category.addon": "Add-ons",
     "category.recurso": "Resources",
-    "category.ai": "AI Experience",
+    "category.ai": "Experience Units",
     "category.dispositivo": "Devices",
     "category.almacenamiento": "Storage",
-    "category.tokens": "AI Tokens",
+    "category.tokens": "Experience Units",
     "category.fairuse": "Fair Use (Voice and Outbound)",
 
     "current.subject": "📈 Current Report - {{org}} | License Status",
@@ -343,10 +343,10 @@ const MESSAGES = {
     "category.licencia": "Licenças",
     "category.addon": "Add-ons",
     "category.recurso": "Recursos",
-    "category.ai": "AI Experience",
+    "category.ai": "Unidades de Experiência",
     "category.dispositivo": "Dispositivos",
     "category.almacenamiento": "Armazenamento",
-    "category.tokens": "Tokens de IA",
+    "category.tokens": "Experience Units",
     "category.fairuse": "Fair Use (Voz e Outbound)",
 
     "current.subject": "📈 Relatório Atual - {{org}} | Status das Licenças",
