@@ -16,12 +16,32 @@ async function getRealPresence(org) {
       },
     );
 
-    const result = { available: 0, onCall: 0, onBreak: 0, acw: 0 };
+    const result = {
+      available: 0,
+      onCall: 0,
+      onBreak: 0,
+      acw: 0,
+      onQueue: 0,
+      offQueue: 0,
+      interactingOffline: 0,
+    };
     for (const user of users) {
       const presence = String(
         user.presence?.presenceDefinition?.systemPresence || "",
       ).toLowerCase();
       const routingStatus = String(user.routingStatus?.status || "").toLowerCase();
+      if (!routingStatus) continue;
+      if (
+        routingStatus === "idle" ||
+        routingStatus === "interacting" ||
+        routingStatus === "communicating" ||
+        routingStatus === "not_responding" ||
+        routingStatus === "after_call_work" ||
+        routingStatus === "acw"
+      ) {
+        result.onQueue += 1;
+      }
+      if (routingStatus === "off_queue") result.offQueue += 1;
 
       if (presence.includes("meal") || presence.includes("break") || presence.includes("away")) {
         result.onBreak += 1;
@@ -31,8 +51,10 @@ async function getRealPresence(org) {
         presence.includes("communicating")
       ) {
         result.onCall += 1;
+        if (presence === "offline") result.interactingOffline += 1;
       } else if (
         routingStatus === "not responding" ||
+        routingStatus === "not_responding" ||
         routingStatus === "after_call_work" ||
         routingStatus === "acw"
       ) {
@@ -477,6 +499,7 @@ async function getRealAnalytics(org) {
         voiceServiceDenominator > 0
           ? Number(((voiceServiceNumerator / voiceServiceDenominator) * 100).toFixed(1))
           : null,
+      serviceLevelDenominator: voiceServiceDenominator,
       averageAnswerSeconds: answerCount ? Math.round(answerSum / answerCount / 1000) : 0,
       averageHandleSeconds: handleCount ? Math.round(handleSum / handleCount / 1000) : 0,
       waiting,

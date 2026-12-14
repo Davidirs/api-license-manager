@@ -38,7 +38,15 @@ async function getMonitoringSnapshot(org, { force = false } = {}) {
         getIntegrationsAlerts(org),
       ]);
 
-      let agents = { available: 0, onCall: 0, onBreak: 0, acw: 0 };
+      let agents = {
+        available: 0,
+        onCall: 0,
+        onBreak: 0,
+        acw: 0,
+        onQueue: 0,
+        offQueue: 0,
+        interactingOffline: 0,
+      };
       let presenceAvailable = false;
       if (presenceResult.status === "fulfilled") {
         agents = presenceResult.value;
@@ -55,6 +63,7 @@ async function getMonitoringSnapshot(org, { force = false } = {}) {
         outboundRealTime: null,
         realTimeCallsError: null,
         serviceLevel: null,
+        serviceLevelDenominator: 0,
         averageAnswerSeconds: 0,
         averageHandleSeconds: 0,
         waiting: 0,
@@ -181,12 +190,17 @@ async function getMonitoringSnapshot(org, { force = false } = {}) {
 
       const hasCriticalEdge = edges.some((edge) => edge.status === "Crítico");
       const hasInactiveEdge = edges.some((edge) => edge.status !== "Operativo");
+      const hasDegradedSla =
+        analyticsAvailable &&
+        analytics.serviceLevelDenominator >= 10 &&
+        analytics.serviceLevel !== null &&
+        analytics.serviceLevel < 60;
 
       const overallStatus = authError
         ? "Sin datos"
         : hasCriticalExternalTrunk || hasCriticalEdge
           ? "Crítico"
-          : hasDegradedExternalTrunk || hasInactiveEdge || callFlowSaturated
+          : hasDegradedExternalTrunk || hasInactiveEdge || callFlowSaturated || hasDegradedSla
             ? "Degradado"
             : presenceAvailable || analyticsAvailable || trunksAvailable || edgesAvailable
               ? "Operativo"

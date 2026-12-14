@@ -21,6 +21,10 @@ const { diagnoseConversation } = require("../services/noc/nocDiagnosisService");
 const { getFlowContainment } = require("../services/noc/nocFlowContainmentService");
 const { queryAuditLogs } = require("../services/noc/nocAuditService");
 const { getTelephonyDiagnostics } = require("../services/noc/nocTelephonyDiagnosticsService");
+const {
+  listOrganizationFlows,
+  getFlowBlueprint,
+} = require("../services/noc/nocFlowInspectorService");
 
 const soporteRouter = express.Router();
 
@@ -231,6 +235,33 @@ soporteRouter.get(
         data,
       });
     }
+  }),
+);
+
+// GET /api/soporte/organizaciones/:id/flows — Listado de flujos Architect de la organización
+soporteRouter.get(
+  "/organizaciones/:id/flows",
+  nocRoute(async (req, res) => {
+    const { org } = await resolveAccessibleOrg(req, req.params.id);
+    const data = await listOrganizationFlows(org);
+    res.status(200).json({
+      success: true,
+      data,
+    });
+  }),
+);
+
+// GET /api/soporte/organizaciones/:id/flows/:flowId/blueprint — Blueprint (intents, utterances, arquitectura)
+soporteRouter.get(
+  "/organizaciones/:id/flows/:flowId/blueprint",
+  nocRoute(async (req, res) => {
+    const { org } = await resolveAccessibleOrg(req, req.params.id);
+    const flowId = String(req.params.flowId || "").trim();
+    const data = await getFlowBlueprint(org, flowId);
+    res.status(200).json({
+      success: true,
+      data,
+    });
   }),
 );
 

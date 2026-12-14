@@ -20,6 +20,9 @@ function maskIdentifier(value) {
         return "****";
     return `${"*".repeat(Math.min(8, trimmed.length - 4))}${trimmed.slice(-4)}`;
 }
+function isObjectId(value) {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
 async function getRunbooks(organizationId) {
     const candidates = [
         ...(env_js_1.config.runbooksFile ? [env_js_1.config.runbooksFile] : []),
@@ -905,6 +908,11 @@ async function diagnoseConversation(organizationId, conversationId) {
             .map((segment) => segment.queueId)
             .filter((queueId) => typeof queueId === "string"))
     ];
+    const userIds = [
+        ...new Set(participants
+            .map((participant) => participant.userId)
+            .filter((userId) => typeof userId === "string" && Boolean(userId)))
+    ];
     const startDate = typeof details.conversationStart === "string" ? details.conversationStart : null;
     const endDate = typeof details.conversationEnd === "string" ? details.conversationEnd : null;
     const trunkIpsPromise = (0, genesys_trunk_service_js_1.listGenesysTrunksWithSrtp)(organizationId)
@@ -924,19 +932,64 @@ async function diagnoseConversation(organizationId, conversationId) {
         return [...ips];
     })
         .catch(() => []);
-    const [queueNames, trunkConfiguredIps, recordings] = await Promise.all([
+    const [queueNames, userNames, flowNames, trunkConfiguredIps, recordings] = await Promise.all([
         Promise.all(queueIds.slice(0, 15).map(async (queueId) => {
             try {
                 const queue = await (0, genesys_client_js_1.genesysRequest)(organizationId, `/api/v2/routing/queues/${encodeURIComponent(queueId)}`);
-                return queue.name ?? queueId;
+                return queue.name?.trim() || null;
             }
-            catch {
-                return queueId;
+            catch (error) {
+                if (error instanceof app_error_js_1.NocError && (error.statusCode === 403 || error.statusCode === 404)) {
+                    return null;
+                }
+                throw error;
+            }
+        })),
+        Promise.all(userIds.slice(0, 15).map(async (userId) => {
+            try {
+                const user = await (0, genesys_client_js_1.genesysRequest)(organizationId, `/api/v2/users/${encodeURIComponent(userId)}`);
+                return user.name?.trim() || null;
+            }
+            catch (error) {
+                if (error instanceof app_error_js_1.NocError && (error.statusCode === 403 || error.statusCode === 404)) {
+                    return null;
+                }
+                throw error;
+            }
+        })),
+        Promise.all([...new Set(flows)].slice(0, 15).map(async (flowId) => {
+            try {
+                const flow = await (0, genesys_client_js_1.genesysRequest)(organizationId, `/api/v2/flows/${encodeURIComponent(flowId)}`);
+                return flow.name?.trim() || null;
+            }
+            catch (error) {
+                if (error instanceof app_error_js_1.NocError && (error.statusCode === 403 || error.statusCode === 404)) {
+                    return null;
+                }
+                throw error;
             }
         })),
         trunkIpsPromise,
         fetchConversationRecordings(organizationId, conversationId)
     ]);
+    const queueNameById = new Map();
+    queueIds.slice(0, 15).forEach((qid, idx) => {
+        const qname = queueNames[idx];
+        if (qname)
+            queueNameById.set(qid, qname);
+    });
+    const userNameById = new Map();
+    userIds.slice(0, 15).forEach((userId, idx) => {
+        const name = userNames[idx];
+        if (name)
+            userNameById.set(userId, name);
+    });
+    const flowNameById = new Map();
+    [...new Set(flows)].slice(0, 15).forEach((flowId, idx) => {
+        const name = flowNames[idx];
+        if (name)
+            flowNameById.set(flowId, name);
+    });
     const sipTrace = await fetchSipTrace(organizationId, conversationId, startDate, endDate, trunkConfiguredIps);
     const duration = startDate && endDate
         ? Math.max(0, Math.round((new Date(endDate).getTime() - new Date(startDate).getTime()) / 1000))
@@ -955,16 +1008,17 @@ async function diagnoseConversation(organizationId, conversationId) {
         const sessions = Array.isArray(participant.sessions)
             ? participant.sessions
             : [];
+        const userId = typeof participant.userId === "string" ? participant.userId : null;
+        const participantId = typeof participant.participantId === "string" ? participant.participantId : null;
+        const participantNames = [participant.participantName, participant.name]
+            .filter((name) => typeof name === "string")
+            .map((name) => name.trim())
+            .filter((name) => Boolean(name) && !isObjectId(name) && name !== userId && name !== participantId);
+        const purpose = typeof participant.purpose === "string" ? participant.purpose : "Desconocido";
         return {
-            name: typeof participant.participantName === "string"
-                ? participant.participantName
-                : typeof participant.name === "string"
-                    ? participant.name
-                    : typeof participant.userId === "string"
-                        ? participant.userId
-                        : "Participante",
-            type: typeof participant.purpose === "string" ? participant.purpose : "Desconocido",
-            participantId: typeof participant.participantId === "string" ? participant.participantId : null,
+            name: participantNames[0] ?? (userId ? userNameById.get(userId) : undefined) ?? purpose,
+            type: purpose,
+            participantId,
             sessions: sessions.map((session) => {
                 const endpointStats = Array.isArray(session.mediaEndpointStats)
                     ? session.mediaEndpointStats
@@ -1009,6 +1063,9 @@ async function diagnoseConversation(organizationId, conversationId) {
                         start: typeof segment.segmentStart === "string" ? segment.segmentStart : null,
                         end: typeof segment.segmentEnd === "string" ? segment.segmentEnd : null,
                         queueId: typeof segment.queueId === "string" ? segment.queueId : null,
+                        queueName: typeof segment.queueId === "string"
+                            ? (queueNameById.get(segment.queueId) ?? null)
+                            : null,
                         disconnectType: typeof segment.disconnectType === "string" ? segment.disconnectType : null,
                         wrapUpCode: typeof segment.wrapUpCode === "string" ? segment.wrapUpCode : null
                     }))
@@ -1053,10 +1110,10 @@ async function diagnoseConversation(organizationId, conversationId) {
             : [],
         minMos,
         minRFactor,
-        queues: queueNames.length ? queueNames : queueIds,
+        queues: [...new Set(queueNames.filter((name) => name !== null))],
         participants: mappedParticipants,
         durationSeconds: duration,
-        architectFlow: flows[0] ?? null,
+        architectFlow: flows[0] ? flowNameById.get(flows[0]) ?? null : null,
         disconnect,
         sipTrace,
         pcapAnalysis,

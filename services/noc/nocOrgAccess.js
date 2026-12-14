@@ -146,6 +146,10 @@ async function getAccessibleInternalOrgs(req, { forceRefresh = false } = {}) {
     throw new NocError("No tienes permisos para acceder al centro de soporte NOC.", 403, "FORBIDDEN_ROLE");
   }
 
+  if (userFound.nocEnabled !== true) {
+    throw new NocError("No tienes habilitado el acceso al Centro de Soporte NOC.", 403, "NOC_ACCESS_DISABLED");
+  }
+
   const thrustedSet = new Set(normalizeThrustedList(userFound.thrusted));
   const orgs = allOrgs.filter(
     (org) =>

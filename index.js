@@ -527,6 +527,8 @@ app.post("/api/login", async (req, res) => {
     // devolvía el documento completo y el navegador acababa guardando el hash
     // de la contraseña y las credenciales OAuth de Genesys en sessionStorage.
     let userResponse = sanitizeUser(userFound);
+    userResponse.nocEnabled =
+      userFound.role === "administrator" || userFound.nocEnabled === true;
 
     // Si es supervisor, sobrescribir orgname, orgId y region con los datos de
     // la organización a la que está iniciando sesión, ya que puede navegar en
@@ -790,6 +792,8 @@ app.post(
       userResponse.orgToken = orgToken;
       userResponse.aiEnabled = org.aiEnabled !== false;
       userResponse.whatsappEnabled = isOrgWhatsappEnabled(org);
+      userResponse.nocEnabled =
+        userFound.role === "administrator" || userFound.nocEnabled === true;
 
       const sessionToken = signSession({
         username: req.auth.sub,
@@ -2957,6 +2961,10 @@ app.post("/api/setuser", async (req, res) => {
         preferences: withServerManagedWhatsapp(withNormalizedLanguage(userToCreate.preferences), null),
         // Los usuarios nuevos se crean activos por defecto.
         active: true,
+        // El acceso al Centro de Soporte NOC está desactivado por defecto para supervisores.
+        nocEnabled:
+          userToCreate.role === "supervisor" &&
+          userToCreate.nocEnabled === true,
       };
       await userRef.set(firestoreUser);
       forgetRecipient(cleanUsername);
@@ -2995,6 +3003,9 @@ app.post("/api/setuser", async (req, res) => {
         } = userToCreate;
 
         updates = { ...safeUserFields, orgname };
+        if ("nocEnabled" in safeUserFields) {
+          updates.nocEnabled = safeUserFields.nocEnabled === true;
+        }
         if (safeUserFields.preferences && typeof safeUserFields.preferences === "object") {
           updates.preferences = withServerManagedWhatsapp(
             withNormalizedLanguage(safeUserFields.preferences),
@@ -3259,6 +3270,60 @@ app.post("/api/user/status", requireAdmin, async (req, res) => {
     });
   } catch (error) {
     console.error("❌ Error en POST /api/user/status:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Error interno del servidor",
+      detail: error.message,
+    });
+  }
+});
+
+// Habilitar / Deshabilitar acceso al Centro de Soporte NOC para un usuario.
+app.post("/api/admin/user-noc", requireAdmin, async (req, res) => {
+  try {
+    const { username, nocEnabled } = req.body;
+
+    if (!username || typeof nocEnabled !== "boolean") {
+      return res.status(400).json({
+        success: false,
+        message: "username y nocEnabled (boolean) son requeridos.",
+      });
+    }
+
+    const cleanUsername = String(username).trim();
+    const userRef = db.collection("users").doc(cleanUsername);
+    const userDoc = await userRef.get();
+
+    if (!userDoc.exists) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Usuario no encontrado." });
+    }
+
+    await userRef.set({ nocEnabled }, { merge: true });
+    invalidateNocOrgCache(cleanUsername);
+
+    console.log(
+      `🛡️ [NOC ${nocEnabled ? "habilitado" : "deshabilitado"}] username="${cleanUsername}"`,
+    );
+
+    logEvent({
+      type: EVENT.USER_STATUS_CHANGED,
+      req,
+      target: cleanUsername,
+      orgname: userDoc.data().orgname || null,
+      orgId: userDoc.data().orgId || null,
+      message: `Acceso NOC ${nocEnabled ? "habilitado" : "deshabilitado"}.`,
+      detail: { nocEnabled },
+    });
+
+    return res.status(200).json({
+      success: true,
+      nocEnabled,
+      message: `Acceso NOC ${nocEnabled ? "habilitado" : "deshabilitado"} exitosamente.`,
+    });
+  } catch (error) {
+    console.error("❌ Error en POST /api/admin/user-noc:", error);
     return res.status(500).json({
       success: false,
       message: "Error interno del servidor",
