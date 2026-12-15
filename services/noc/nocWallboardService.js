@@ -12,13 +12,7 @@ const WALLBOARD_CARD_TIMEOUT_MS = 10_000;
 function withTimeout(promise, ms, label) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(
-        new NocError(
-          `Tiempo agotado consultando ${label}`,
-          504,
-          "WALLBOARD_ORG_TIMEOUT",
-        ),
-      );
+      reject(new NocError(`Tiempo agotado consultando ${label}`, 504, "WALLBOARD_ORG_TIMEOUT"));
     }, ms);
     promise.then(
       (val) => {
@@ -36,19 +30,16 @@ function withTimeout(promise, ms, label) {
 async function mapWithConcurrency(items, concurrency, worker) {
   const results = new Array(items.length);
   let cursor = 0;
-  const runners = Array.from(
-    { length: Math.min(concurrency, items.length) },
-    async () => {
-      while (cursor < items.length) {
-        const idx = cursor;
-        cursor += 1;
-        const item = items[idx];
-        if (item !== undefined) {
-          results[idx] = await worker(item);
-        }
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      const item = items[idx];
+      if (item !== undefined) {
+        results[idx] = await worker(item);
       }
-    },
-  );
+    }
+  });
   await Promise.all(runners);
   return results;
 }
@@ -100,9 +91,7 @@ async function loadOrgWallboardCard(org, force) {
           abandonedCalls: snapshot.summary.abandonedCalls ?? 0,
           agents: snapshot.summary.agents,
           mosAverage: snapshot.telephony.mosAverage ?? null,
-          criticalAlertsCount: snapshot.alerts.filter(
-            (a) => a.severity === "Crítica",
-          ).length,
+          criticalAlertsCount: snapshot.alerts.filter((a) => a.severity === "Crítica").length,
           alertsCount: snapshot.alerts.length,
           alerts: snapshot.alerts,
         };
@@ -117,8 +106,7 @@ async function loadOrgWallboardCard(org, force) {
           waitingInteractions: 0,
           alertsCount: 0,
           alerts: [],
-          error:
-            error instanceof NocError ? error.message : "Datos no disponibles",
+          error: error instanceof NocError ? error.message : "Datos no disponibles",
         };
       }
     },
