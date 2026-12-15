@@ -141,9 +141,17 @@ async function fetchNewOrgToken(org, cacheKey) {
 }
 
 async function getGenesysAuth(org, forceRefresh = false) {
-  if (!org || !org.credentialConfigured || !org.clientId || !org.clientSecret) {
+  if (typeof org === "string" && org.trim()) {
+    const { loadAllOrgsCached } = require("./nocOrgAccess");
+    const catalog = await loadAllOrgsCached();
+    const resolved = catalog.find((o) => o.id === org || o.orgId === org);
+    if (resolved) {
+      org = resolved;
+    }
+  }
+  if (!org || typeof org !== "object" || !org.credentialConfigured || !org.clientId || !org.clientSecret) {
     throw new NocError(
-      `La organización "${org?.nombre || "seleccionada"}" no tiene credenciales OAuth configuradas.`,
+      `La organización "${(typeof org === "object" && org?.nombre) || "seleccionada"}" no tiene credenciales OAuth configuradas.`,
       422,
       "GENESYS_CREDENTIALS_NOT_FOUND",
     );

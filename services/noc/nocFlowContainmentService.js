@@ -168,6 +168,7 @@ async function getFlowContainment(org) {
     return pending;
 }
 async function fetchFlowContainment(reqOrg) {
+    const organizationId = reqOrg;
     const end = new Date();
     const start = new Date(end.getTime() - 24 * 60 * 60 * 1000);
     const interval = `${start.toISOString()}/${end.toISOString()}`;

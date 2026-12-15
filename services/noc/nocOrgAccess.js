@@ -199,6 +199,7 @@ function invalidateNocOrgCache(username) {
 module.exports = {
   getAccessibleInternalOrgs,
   resolveAccessibleOrg,
+  loadAllOrgsCached,
   toPublicOrganization,
   invalidateNocOrgCache,
   normalizeRegionCode,

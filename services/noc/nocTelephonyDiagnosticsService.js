@@ -61,6 +61,7 @@ function inferCountryPrefixFromDigits(digits) {
     return null;
 }
 async function loadOutboundRoutesCached(organizationId, signal) {
+    const orgKey = typeof organizationId === "string" ? organizationId : organizationId.id;
     const cached = outboundRoutesCache.get(orgKey);
     if (cached && cached.expiresAt > Date.now()) {
         return cached.routes;
@@ -91,6 +92,7 @@ async function loadOutboundRoutesCached(organizationId, signal) {
     return routes;
 }
 async function loadSiteNumberPlansCached(organizationId, signal) {
+    const orgKey = typeof organizationId === "string" ? organizationId : organizationId.id;
     const cached = sitePlansCache.get(orgKey);
     if (cached && cached.expiresAt > Date.now()) {
         return cached.sites;
@@ -176,6 +178,7 @@ async function loadSiteNumberPlansCached(organizationId, signal) {
     return contexts;
 }
 async function loadUserNamesDirectory(organizationId, signal) {
+    const orgKey = typeof organizationId === "string" ? organizationId : organizationId.id;
     const cached = userDirCache.get(orgKey);
     if (cached && cached.expiresAt > Date.now()) {
         return cached.names;
@@ -288,6 +291,7 @@ function resolvePddStatus(pddP95Ms, pddAvgMs) {
     return "Operativo";
 }
 function buildEmptyDiagnostics(organizationId, windowHours, options) {
+    const orgKey = typeof organizationId === "string" ? organizationId : organizationId.id;
     return {
         organizationId: orgKey,
         generatedAt: new Date().toISOString(),
@@ -341,10 +345,11 @@ function buildEmptyDiagnostics(organizationId, windowHours, options) {
         }
     };
 }
-async function getTelephonyDiagnostics(organizationId, options) {
-    const organization = await (0, organization_service_js_1.getOrganizationById)(organizationId);
-    if (!organization) {
-        throw new app_error_js_1.NocError(`No existe la organización '${organizationId}'.`, 404, "ORGANIZATION_NOT_FOUND");
+async function getTelephonyDiagnostics(orgOrId, options) {
+    const orgObj = typeof orgOrId === "string" ? { id: orgOrId } : orgOrId;
+    const orgKey = orgObj?.id || String(orgOrId || "");
+    if (!orgKey) {
+        throw new app_error_js_1.NocError("Organización no especificada.", 400, "ORGANIZATION_NOT_FOUND");
     }
     const windowHours = Math.min(6, Math.max(1, Math.round(options?.windowHours ?? 2)));
     const cacheKey = `${orgKey}:${windowHours}`;
@@ -374,6 +379,8 @@ async function getTelephonyDiagnostics(organizationId, options) {
     return task;
 }
 async function computeTelephonyDiagnostics(orgObj, windowHours, signal) {
+    const organizationId = orgObj;
+    const orgKey = typeof orgObj === "string" ? orgObj : orgObj.id;
     const now = new Date();
     const start = new Date(now.getTime() - windowHours * 60 * 60 * 1000);
     const interval = `${start.toISOString()}/${now.toISOString()}`;
@@ -1235,6 +1242,7 @@ const METHOD_PRIORITY = {
 };
 async function resolveTrunkTraffic(params) {
     const { organizationId, activeRecords, records, externalTrunks, outboundRoutes, sitePlans, signal } = params;
+    const orgKey = typeof organizationId === "string" ? organizationId : organizationId.id;
     if (externalTrunks.length === 0)
         return [];
     const routeKeyOf = (rec) => {
@@ -1270,7 +1278,7 @@ async function resolveTrunkTraffic(params) {
         }
     }
     // Probe SIP traces for uncached groups unless siptraces recently returned 403 for this org
-    let sipForbidden = (siptraceForbiddenUntil.get(organizationId) ?? 0) > nowMs;
+    let sipForbidden = (siptraceForbiddenUntil.get(orgKey) ?? 0) > nowMs;
     if (!sipForbidden && uncachedGroups.length > 0) {
         let cursor = 0;
         const workers = Array.from({ length: Math.min(5, uncachedGroups.length) }, async () => {
@@ -1307,7 +1315,7 @@ async function resolveTrunkTraffic(params) {
                         }
                         if (error instanceof app_error_js_1.NocError && error.statusCode === 403) {
                             sipForbidden = true;
-                            siptraceForbiddenUntil.set(organizationId, Date.now() + SIPTRACE_FORBIDDEN_TTL_MS);
+                            siptraceForbiddenUntil.set(orgKey, Date.now() + SIPTRACE_FORBIDDEN_TTL_MS);
                             break;
                         }
                     }

@@ -5,9 +5,8 @@ exports.getFlowBlueprint = getFlowBlueprint;
 const app_error_js_1 = require("./nocErrors");
 const genesys_client_js_1 = require("./nocGenesysClient");
 async function listOrganizationFlows(organizationId) {
-    const organization = await (0, organization_service_js_1.getOrganizationById)(organizationId);
-    if (!organization) {
-        throw new app_error_js_1.NocError(`No existe la organización '${organizationId}'.`, 404, "ORGANIZATION_NOT_FOUND");
+    if (!organizationId) {
+        throw new app_error_js_1.NocError("Organización no especificada.", 400, "ORGANIZATION_NOT_FOUND");
     }
     try {
         const flows = [];
@@ -141,9 +140,8 @@ function extractIntents(cfg) {
         .sort((a, b) => b.utteranceCount - a.utteranceCount || a.name.localeCompare(b.name));
 }
 async function getFlowBlueprint(organizationId, flowId) {
-    const organization = await (0, organization_service_js_1.getOrganizationById)(organizationId);
-    if (!organization) {
-        throw new app_error_js_1.NocError(`No existe la organización '${organizationId}'.`, 404, "ORGANIZATION_NOT_FOUND");
+    if (!organizationId) {
+        throw new app_error_js_1.NocError("Organización no especificada.", 400, "ORGANIZATION_NOT_FOUND");
     }
     try {
         const cfg = await (0, genesys_client_js_1.genesysRequest)(organizationId, `/api/v2/flows/${encodeURIComponent(flowId)}/latestconfiguration`);
